@@ -1,0 +1,85 @@
+{
+  "page": 1,
+  "total_pages": 1,
+  "fetched_at": "2026-11-22T18:00:00Z",
+  "subscribers": [
+    {
+      "account_id": "ACC-10042",
+      "customer_name": "Jordan Patel",
+      "email": "j.patel@example.com",
+      "phone": "206-555-0142",
+      "plan_tier": "Magenta Max",
+      "monthly_arpu": 85.50,
+      "tenure_months": 4,
+      "support_tickets_30d": 4,
+      "dropped_call_rate": 0.08,
+      "autopay_enabled": false,
+      "promo_expiring_days": 12
+    },
+    {
+      "account_id": "ACC-10089",
+      "customer_name": "Elena Rostova",
+      "email": "elena.r@example.com",
+      "phone": "425-555-0198",
+      "plan_tier": "Go5G Plus",
+      "monthly_arpu": 95.00,
+      "tenure_months": 38,
+      "support_tickets_30d": 0,
+      "dropped_call_rate": 0.01,
+      "autopay_enabled": true,
+      "promo_expiring_days": 180
+    },
+    {
+      "account_id": "ACC-10104",
+      "customer_name": "Marcus Vance",
+      "email": "m.vance@example.com",
+      "phone": "253-555-0117",
+      "plan_tier": "Essentials",
+      "monthly_arpu": "60.00",
+      "tenure_months": 7,
+      "support_tickets_30d": 3,
+      "dropped_call_rate": 0.06,
+      "autopay_enabled": false,
+      "promo_expiring_days": 5
+    },
+    {
+      "account_id": "ACC-10118",
+      "customer_name": "Priya Nair",
+      "email": "priya.nair@example.com",
+      "phone": "206-555-0183",
+      "plan_tier": "Go5G Next",
+      "monthly_arpu": null,
+      "tenure_months": 14,
+      "support_tickets_30d": 2,
+      "dropped_call_rate": 0.03,
+      "autopay_enabled": true,
+      "promo_expiring_days": 25
+    },
+    {
+      "account_id": "ACC-10155",
+      "customer_name": "Devon Brooks",
+      "email": "dbrooks@example.com",
+      "phone": "425-555-0166",
+      "plan_tier": "Magenta Max",
+      "monthly_arpu": 85.00,
+      "tenure_months": 2,
+      "support_tickets_30d": 5,
+      "dropped_call_rate": 0.11,
+      "autopay_enabled": false,
+      "promo_expiring_days": 3
+    },
+    {
+      "account_id": "ACC-10199",
+      "customer_name": "Hannah Kim",
+      "email": "h.kim@example.com",
+      "phone": "206-555-0129",
+      "plan_tier": "Go5G Plus",
+      "monthly_arpu": 90.00,
+      "tenure_months": 24,
+      "support_tickets_30d": 1,
+      "dropped_call_rate": 0.02,
+      "autopay_enabled": true,
+      "promo_expiring_days": 90
+    }
+  ]
+}

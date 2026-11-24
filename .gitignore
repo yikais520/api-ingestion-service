@@ -1,0 +1,24 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# macOS
+.DS_Store
+
+# Environment & secrets
+.env
+.env.*
+
+# Linter / type-checker caches
+.ruff_cache/
+.mypy_cache/
+
+# Generated sample output
+legacy_scripts/high_risk_report.json

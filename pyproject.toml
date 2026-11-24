@@ -1,0 +1,42 @@
+[project]
+name = "api-ingestion-service"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "kks", email = "leosun080520@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = []
+
+[project.scripts]
+api-ingestion-service = "api_ingestion_service:main"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "ruff>=0.17.6",
+]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 88
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors (spacing, indentation, line length)
+    "F",    # pyflakes (unused imports, undefined variables)
+    "I",    # isort (alphabetical, grouped import sorting)
+    "B",    # flake8-bugbear (common bugs like bare except or mutable defaults)
+    "UP",   # pyupgrade (modern Python syntax)
+    "T20",  # flake8-print (flags print() so you use logging instead)
+]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+files = ["src"]
