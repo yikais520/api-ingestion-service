@@ -1,2 +1,22 @@
+"""Entry point for the subscriber churn API ingestion service."""
+
+import logging
+
+from api_ingestion_service.config import load_config
+from api_ingestion_service.loader import load_subscribers, save_churn_summary
+from api_ingestion_service.logging_config import configure_logging
+from api_ingestion_service.scoring import build_churn_summary
+
+logger = logging.getLogger(__name__)
+
+
 def main() -> None:
-    print("Hello from api-ingestion-service!")
+    """Run the end-to-end subscriber ingestion and churn risk reporting pipeline."""
+    config = load_config()
+    configure_logging(config.log_level)
+
+    logger.info("Starting subscriber churn ingestion pipeline")
+    subscribers = load_subscribers(config.input_path)
+    summary = build_churn_summary(subscribers, config)
+    save_churn_summary(summary, config.output_path)
+    logger.info("Pipeline completed successfully")
