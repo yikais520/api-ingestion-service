@@ -1,102 +1,81 @@
-"""Typed domain models for subscriber ingestion and churn risk reporting.
+"""Pydantic v2 data contracts for subscriber ingestion and churn reporting.
 
 Note:
     Customer PII fields (such as customer_name, email, and phone) are
-    intentionally excluded from these internal models so downstream scoring,
-    logging, and reporting cannot accidentally leak personal data.
+    intentionally excluded from these models. Setting ``extra="ignore"`` on
+    inbound models strips PII automatically at the ingestion boundary so
+    downstream scoring, logging, and reporting cannot leak personal data.
 """
 
-from dataclasses import dataclass
+from datetime import datetime
 from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 type RiskTier = Literal["HIGH", "MEDIUM", "LOW"]
 
 
-@dataclass(frozen=True)
-class SubscriberRecord:
-    """Normalized, PII-free representation of a subscriber record.
+class SubscriberRecord(BaseModel):
+    """Normalized, PII-free contract for a single subscriber record."""
 
-    Attributes:
-        account_id: Opaque subscriber account identifier.
-        plan_tier: Name of the subscriber's current mobile plan.
-        monthly_arpu: Parsed monthly average revenue per user, or None if invalid.
-        tenure_months: Number of months the subscriber has been active.
-        support_tickets_30d: Support ticket count over the last 30 days.
-        dropped_call_rate: Fraction of dropped calls (0.0 to 1.0).
-        autopay_enabled: Whether autopay is active on the account.
-        promo_expiring_days: Days remaining until promotional pricing expires.
-    """
+    model_config = ConfigDict(frozen=True, extra="ignore")
 
-    account_id: str
-    plan_tier: str
-    monthly_arpu: float | None
-    tenure_months: int
-    support_tickets_30d: int
-    dropped_call_rate: float
+    account_id: str = Field(min_length=1)
+    plan_tier: str = Field(min_length=1)
+    monthly_arpu: float | None = None
+    tenure_months: int = Field(ge=0)
+    support_tickets_30d: int = Field(ge=0)
+    dropped_call_rate: float = Field(ge=0.0, le=1.0)
     autopay_enabled: bool
-    promo_expiring_days: int
+    promo_expiring_days: int = Field(ge=0)
+
+    @field_validator("monthly_arpu", mode="before")
+    @classmethod
+    def coerce_optional_arpu(cls, value: object) -> float | None:
+        """Coerce numeric strings to float; map missing/invalid values to None."""
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, int | float | str):
+            try:
+                parsed = float(value)
+            except ValueError:
+                return None
+            return parsed if parsed >= 0.0 else None
+        return None
 
 
-@dataclass(frozen=True)
-class ScoredAccount:
-    """Result of evaluating churn risk for a single subscriber.
+class SubscriberPageResponse(BaseModel):
+    """Validated envelope for one paginated subscriber API response."""
 
-    Attributes:
-        account_id: Opaque subscriber account identifier.
-        plan_tier: Name of the subscriber's current mobile plan.
-        risk_score: Bounded churn risk score (0 to config.max_risk_score).
-        risk_tier: Categorical risk tier ("HIGH", "MEDIUM", or "LOW").
-        annual_rev_at_risk: Estimated annual revenue exposed to churn.
-        had_parse_error: True if monthly_arpu was missing or unparseable.
-    """
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    page: int = Field(ge=1)
+    total_pages: int = Field(ge=1)
+    fetched_at: datetime
+    subscribers: tuple[SubscriberRecord, ...]
+
+
+class ScoredAccount(BaseModel):
+    """Result of evaluating churn risk for a single subscriber."""
+
+    model_config = ConfigDict(frozen=True)
 
     account_id: str
     plan_tier: str
-    risk_score: int
+    risk_score: int = Field(ge=0)
     risk_tier: RiskTier
-    annual_rev_at_risk: float
-    had_parse_error: bool = False
-
-    def to_report_dict(self) -> dict[str, object]:
-        """Serialize the scored account into the JSON report schema."""
-        return {
-            "account_id": self.account_id,
-            "plan_tier": self.plan_tier,
-            "risk_score": self.risk_score,
-            "risk_tier": self.risk_tier,
-            "annual_rev_at_risk": self.annual_rev_at_risk,
-        }
+    annual_rev_at_risk: float = Field(ge=0.0)
+    had_parse_error: bool = Field(default=False, exclude=True)
 
 
-@dataclass(frozen=True)
-class ChurnSummary:
-    """Aggregated churn risk report across a batch of subscribers.
+class ChurnSummary(BaseModel):
+    """Aggregated churn risk report across a batch of subscribers."""
 
-    Attributes:
-        generated_at: UTC ISO-8601 timestamp when the summary was produced.
-        total_processed: Total number of subscriber records evaluated.
-        flagged_count: Number of HIGH and MEDIUM risk accounts flagged.
-        parse_errors: Count of records with missing or invalid monthly_arpu.
-        total_annual_rev_at_risk: Sum of annual revenue at risk for flagged accounts.
-        flagged_accounts: Flagged accounts sorted from highest to lowest risk score.
-    """
+    model_config = ConfigDict(frozen=True)
 
     generated_at: str
-    total_processed: int
-    flagged_count: int
-    parse_errors: int
-    total_annual_rev_at_risk: float
+    total_processed: int = Field(ge=0)
+    flagged_count: int = Field(ge=0)
+    parse_errors: int = Field(ge=0)
+    total_annual_rev_at_risk: float = Field(ge=0.0)
     flagged_accounts: tuple[ScoredAccount, ...]
-
-    def to_dict(self) -> dict[str, object]:
-        """Serialize the full churn summary into a JSON-compatible dictionary."""
-        return {
-            "generated_at": self.generated_at,
-            "total_processed": self.total_processed,
-            "flagged_count": self.flagged_count,
-            "parse_errors": self.parse_errors,
-            "total_annual_rev_at_risk": self.total_annual_rev_at_risk,
-            "flagged_accounts": [
-                account.to_report_dict() for account in self.flagged_accounts
-            ],
-        }
