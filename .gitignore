@@ -15,6 +15,7 @@ wheels/
 # Environment & secrets
 .env
 .env.*
+!.env.example
 
 # Linter / type-checker caches
 .ruff_cache/

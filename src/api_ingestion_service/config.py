@@ -1,46 +1,73 @@
-"""Configuration settings for the subscriber churn ingestion pipeline."""
+"""Validated runtime configuration using pydantic-settings."""
 
-import os
-from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal, Self
+
+from pydantic import Field, SecretStr, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_INPUT_PATH = Path("legacy_scripts/sample_api_payload.json")
 DEFAULT_OUTPUT_PATH = Path("legacy_scripts/high_risk_report.json")
 
+type LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
-@dataclass(frozen=True)
-class PipelineConfig:
-    """Immutable runtime settings and scoring thresholds for the pipeline.
 
-    Attributes:
-        input_path: Location of the incoming subscriber JSON payload.
-        output_path: Destination path for the generated churn summary report.
-        log_level: Minimum severity level emitted by application loggers.
-        high_risk_threshold: Minimum score classified as HIGH churn risk.
-        medium_risk_threshold: Minimum score classified as MEDIUM churn risk.
-        max_risk_score: Upper cap applied to any subscriber's risk score.
+class PipelineConfig(BaseSettings):
+    """Immutable, validated settings loaded from environment variables and .env.
+
+    Environment variables use the ``INGESTION_`` prefix (for example,
+    ``INGESTION_LOG_LEVEL=DEBUG`` or ``INGESTION_API_KEY=...``).
     """
 
+    model_config = SettingsConfigDict(
+        env_prefix="INGESTION_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        frozen=True,
+    )
+
+    # Local file fallback and report output
     input_path: Path = DEFAULT_INPUT_PATH
     output_path: Path = DEFAULT_OUTPUT_PATH
-    log_level: str = "INFO"
-    high_risk_threshold: int = 70
-    medium_risk_threshold: int = 40
-    max_risk_score: int = 100
+    log_level: LogLevel = "INFO"
+
+    # Churn scoring thresholds
+    high_risk_threshold: int = Field(default=70, ge=1, le=100)
+    medium_risk_threshold: int = Field(default=40, ge=0, le=99)
+    max_risk_score: int = Field(default=100, ge=1, le=100)
+
+    # Async HTTP client & retry controls (used by client.py in Slice 3)
+    api_base_url: str | None = None
+    api_key: SecretStr | None = None
+    http_timeout_seconds: float = Field(default=10.0, gt=0.0, le=120.0)
+    http_max_connections: int = Field(default=10, ge=1, le=100)
+    http_max_retries: int = Field(default=3, ge=1, le=10)
+    http_backoff_min_seconds: float = Field(default=0.5, gt=0.0)
+    http_backoff_max_seconds: float = Field(default=8.0, gt=0.0)
+
+    @model_validator(mode="after")
+    def validate_cross_field_bounds(self) -> Self:
+        """Ensure threshold ordering and retry backoff bounds are consistent."""
+        if self.medium_risk_threshold >= self.high_risk_threshold:
+            msg = (
+                "medium_risk_threshold must be strictly less than "
+                "high_risk_threshold"
+            )
+            raise ValueError(msg)
+        if self.high_risk_threshold > self.max_risk_score:
+            msg = "high_risk_threshold cannot exceed max_risk_score"
+            raise ValueError(msg)
+        if self.http_backoff_min_seconds > self.http_backoff_max_seconds:
+            msg = "http_backoff_min_seconds cannot exceed http_backoff_max_seconds"
+            raise ValueError(msg)
+        return self
 
 
 def load_config() -> PipelineConfig:
-    """Build pipeline configuration from environment variables with safe defaults.
+    """Load and validate pipeline settings from environment variables and .env.
 
     Returns:
-        An immutable PipelineConfig instance.
+        An immutable, validated PipelineConfig instance.
     """
-    input_path = Path(os.getenv("INGESTION_INPUT_PATH", str(DEFAULT_INPUT_PATH)))
-    output_path = Path(os.getenv("INGESTION_OUTPUT_PATH", str(DEFAULT_OUTPUT_PATH)))
-    log_level = os.getenv("INGESTION_LOG_LEVEL", "INFO")
-
-    return PipelineConfig(
-        input_path=input_path,
-        output_path=output_path,
-        log_level=log_level,
-    )
+    return PipelineConfig()
