@@ -1,21 +1,24 @@
 [project]
 name = "api-ingestion-service"
 version = "0.1.0"
-description = "Add your description here"
+description = "Async subscriber churn ingestion pipeline and FastAPI service with Pydantic v2 PII stripping, OAuth2 token refresh, and paginated reporting."
 readme = "README.md"
 authors = [
     { name = "kks", email = "leosun080520@gmail.com" }
 ]
 requires-python = ">=3.14"
 dependencies = [
+    "fastapi>=0.165.0",
     "httpx>=0.28.1",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.3",
     "tenacity>=9.2.1",
+    "uvicorn>=0.54.0",
 ]
 
 [project.scripts]
 api-ingestion-service = "api_ingestion_service:main"
+api-ingestion-server = "api_ingestion_service.api:serve"
 
 [build-system]
 requires = ["uv_build>=0.13.9,<0.14.0"]

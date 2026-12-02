@@ -13,6 +13,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 type RiskTier = Literal["HIGH", "MEDIUM", "LOW"]
+type FlaggedRiskTier = Literal["HIGH", "MEDIUM"]
 
 
 class SubscriberRecord(BaseModel):
@@ -79,3 +80,48 @@ class ChurnSummary(BaseModel):
     parse_errors: int = Field(ge=0)
     total_annual_rev_at_risk: float = Field(ge=0.0)
     flagged_accounts: tuple[ScoredAccount, ...]
+
+
+class HealthResponse(BaseModel):
+    """Liveness check payload for GET /healthz."""
+
+    model_config = ConfigDict(frozen=True)
+
+    status: Literal["ok"] = "ok"
+    service: str = "api-ingestion-service"
+    upstream_configured: bool
+
+
+class ChurnScoreRequest(BaseModel):
+    """Strict inbound request body for POST /v1/churn/score.
+
+    Uses ``extra="forbid"`` at the request envelope level so caller typos fail
+    fast with HTTP 422, while nested ``SubscriberRecord`` models still strip
+    upstream PII via ``extra="ignore"``.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    subscribers: tuple[SubscriberRecord, ...] = Field(min_length=1)
+
+
+class IngestRequest(BaseModel):
+    """Optional request body for POST /v1/churn/ingest."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    persist_report: bool = False
+
+
+class PaginatedFlaggedAccountsResponse(BaseModel):
+    """Paginated response envelope for GET /v1/churn/flagged."""
+
+    model_config = ConfigDict(frozen=True)
+
+    generated_at: str | None = None
+    page: int = Field(ge=1)
+    page_size: int = Field(ge=1, le=100)
+    total_items: int = Field(ge=0)
+    total_pages: int = Field(ge=0)
+    has_next: bool
+    items: tuple[ScoredAccount, ...]

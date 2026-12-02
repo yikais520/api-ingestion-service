@@ -16,7 +16,7 @@ class PipelineConfig(BaseSettings):
     """Immutable, validated settings loaded from environment variables and .env.
 
     Environment variables use the ``INGESTION_`` prefix (for example,
-    ``INGESTION_LOG_LEVEL=DEBUG`` or ``INGESTION_API_KEY=...``).
+    ``INGESTION_LOG_LEVEL=DEBUG`` or ``INGESTION_SERVICE_API_KEY=...``).
     """
 
     model_config = SettingsConfigDict(
@@ -37,7 +37,10 @@ class PipelineConfig(BaseSettings):
     medium_risk_threshold: int = Field(default=40, ge=0, le=99)
     max_risk_score: int = Field(default=100, ge=1, le=100)
 
-    # Async HTTP client & retry controls (used by client.py in Slice 3)
+    # Inbound FastAPI service authentication
+    service_api_key: SecretStr | None = None
+
+    # Outbound async HTTP client & retry controls
     api_base_url: str | None = None
     api_key: SecretStr | None = None
     http_timeout_seconds: float = Field(default=10.0, gt=0.0, le=120.0)
@@ -46,9 +49,16 @@ class PipelineConfig(BaseSettings):
     http_backoff_min_seconds: float = Field(default=0.5, gt=0.0)
     http_backoff_max_seconds: float = Field(default=8.0, gt=0.0)
 
+    # Outbound OAuth2 Client Credentials flow (optional alternative to static api_key)
+    oauth_token_url: str | None = None
+    oauth_client_id: str | None = None
+    oauth_client_secret: SecretStr | None = None
+    oauth_scope: str | None = None
+    oauth_refresh_buffer_seconds: int = Field(default=60, ge=0, le=600)
+
     @model_validator(mode="after")
     def validate_cross_field_bounds(self) -> Self:
-        """Ensure threshold ordering and retry backoff bounds are consistent."""
+        """Ensure threshold ordering, retry bounds, and OAuth2 settings are valid."""
         if self.medium_risk_threshold >= self.high_risk_threshold:
             msg = (
                 "medium_risk_threshold must be strictly less than "
@@ -60,6 +70,20 @@ class PipelineConfig(BaseSettings):
             raise ValueError(msg)
         if self.http_backoff_min_seconds > self.http_backoff_max_seconds:
             msg = "http_backoff_min_seconds cannot exceed http_backoff_max_seconds"
+            raise ValueError(msg)
+
+        oauth_fields = (
+            self.oauth_token_url,
+            self.oauth_client_id,
+            self.oauth_client_secret,
+        )
+        if any(field is not None for field in oauth_fields) and not all(
+            field is not None for field in oauth_fields
+        ):
+            msg = (
+                "oauth_token_url, oauth_client_id, and oauth_client_secret "
+                "must all be configured together"
+            )
             raise ValueError(msg)
         return self
 
