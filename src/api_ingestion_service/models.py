@@ -13,6 +13,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 type RiskTier = Literal["HIGH", "MEDIUM", "LOW"]
+type FlaggedRiskTier = Literal["HIGH", "MEDIUM"]
 
 
 class SubscriberRecord(BaseModel):
@@ -110,3 +111,17 @@ class IngestRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     persist_report: bool = False
+
+
+class PaginatedFlaggedAccountsResponse(BaseModel):
+    """Paginated response envelope for GET /v1/churn/flagged."""
+
+    model_config = ConfigDict(frozen=True)
+
+    generated_at: str | None = None
+    page: int = Field(ge=1)
+    page_size: int = Field(ge=1, le=100)
+    total_items: int = Field(ge=0)
+    total_pages: int = Field(ge=0)
+    has_next: bool
+    items: tuple[ScoredAccount, ...]

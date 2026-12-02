@@ -1,12 +1,14 @@
-"""FastAPI application exposing churn scoring and ingestion endpoints."""
+"""FastAPI application exposing churn scoring, ingestion, and reporting endpoints."""
 
 import logging
+import math
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated, cast
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Request, Security, status
+import uvicorn
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Security, status
 from pydantic import ValidationError
 
 from api_ingestion_service.auth import api_key_header, verify_api_key_value
@@ -21,8 +23,10 @@ from api_ingestion_service.logging_config import configure_logging
 from api_ingestion_service.models import (
     ChurnScoreRequest,
     ChurnSummary,
+    FlaggedRiskTier,
     HealthResponse,
     IngestRequest,
+    PaginatedFlaggedAccountsResponse,
 )
 from api_ingestion_service.scoring import build_churn_summary
 
@@ -182,7 +186,71 @@ def create_app(
 
         return summary
 
+    @application.get(
+        "/v1/churn/flagged",
+        response_model=PaginatedFlaggedAccountsResponse,
+        tags=["Churn"],
+        summary="List flagged churn-risk accounts with pagination and filtering",
+        dependencies=[Depends(require_api_key)],
+    )
+    async def list_flagged_accounts(
+        request: Request,
+        page: Annotated[
+            int,
+            Query(ge=1, description="1-indexed page number"),
+        ] = 1,
+        page_size: Annotated[
+            int,
+            Query(ge=1, le=100, description="Maximum number of accounts per page"),
+        ] = 20,
+        risk_tier: Annotated[
+            FlaggedRiskTier | None,
+            Query(description="Optional filter for HIGH or MEDIUM risk accounts"),
+        ] = None,
+    ) -> PaginatedFlaggedAccountsResponse:
+        """Return a paginated slice of flagged accounts from the latest run."""
+        latest_summary = cast(
+            ChurnSummary | None,
+            getattr(request.app.state, "latest_summary", None),
+        )
+        if latest_summary is None:
+            return PaginatedFlaggedAccountsResponse(
+                generated_at=None,
+                page=page,
+                page_size=page_size,
+                total_items=0,
+                total_pages=0,
+                has_next=False,
+                items=(),
+            )
+
+        accounts = latest_summary.flagged_accounts
+        if risk_tier is not None:
+            accounts = tuple(
+                account for account in accounts if account.risk_tier == risk_tier
+            )
+
+        total_items = len(accounts)
+        total_pages = math.ceil(total_items / page_size) if total_items > 0 else 0
+        start = (page - 1) * page_size
+        end = start + page_size
+
+        return PaginatedFlaggedAccountsResponse(
+            generated_at=latest_summary.generated_at,
+            page=page,
+            page_size=page_size,
+            total_items=total_items,
+            total_pages=total_pages,
+            has_next=page < total_pages,
+            items=accounts[start:end],
+        )
+
     return application
 
 
 app = create_app()
+
+
+def serve() -> None:
+    """Run the FastAPI service locally via Uvicorn."""
+    uvicorn.run("api_ingestion_service.api:app", host="127.0.0.1", port=8000)
