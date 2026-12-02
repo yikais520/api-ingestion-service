@@ -79,3 +79,34 @@ class ChurnSummary(BaseModel):
     parse_errors: int = Field(ge=0)
     total_annual_rev_at_risk: float = Field(ge=0.0)
     flagged_accounts: tuple[ScoredAccount, ...]
+
+
+class HealthResponse(BaseModel):
+    """Liveness check payload for GET /healthz."""
+
+    model_config = ConfigDict(frozen=True)
+
+    status: Literal["ok"] = "ok"
+    service: str = "api-ingestion-service"
+    upstream_configured: bool
+
+
+class ChurnScoreRequest(BaseModel):
+    """Strict inbound request body for POST /v1/churn/score.
+
+    Uses ``extra="forbid"`` at the request envelope level so caller typos fail
+    fast with HTTP 422, while nested ``SubscriberRecord`` models still strip
+    upstream PII via ``extra="ignore"``.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    subscribers: tuple[SubscriberRecord, ...] = Field(min_length=1)
+
+
+class IngestRequest(BaseModel):
+    """Optional request body for POST /v1/churn/ingest."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    persist_report: bool = False
