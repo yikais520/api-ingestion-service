@@ -132,7 +132,7 @@ class SubscriberAPIClient:
         retrying = AsyncRetrying(
             stop=stop_after_attempt(self._config.http_max_retries),
             wait=wait_exponential_jitter(
-                initial=self._config.http_backoff_min_seconds,
+                multiplier=self._config.http_backoff_min_seconds,
                 max=self._config.http_backoff_max_seconds,
             ),
             retry=retry_if_exception_type(
