@@ -1,0 +1,55 @@
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    container_name: api-ingestion-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ingestion}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-localdevpassword}
+      POSTGRES_DB: ${POSTGRES_DB:-churn_db}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U $${POSTGRES_USER:-ingestion} -d $${POSTGRES_DB:-churn_db}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - ingestion-net
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: api-ingestion-api
+    restart: unless-stopped
+    init: true
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      INGESTION_HOST: "0.0.0.0"
+      INGESTION_PORT: "8000"
+      INGESTION_SERVICE_API_KEY: ${INGESTION_SERVICE_API_KEY:-replace-with-local-service-key}
+      INGESTION_DATABASE_URL: postgresql://${POSTGRES_USER:-ingestion}:${POSTGRES_PASSWORD:-localdevpassword}@db:5432/${POSTGRES_DB:-churn_db}
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - ingestion-net
+
+volumes:
+  postgres_data:
+
+networks:
+  ingestion-net:
+    driver: bridge

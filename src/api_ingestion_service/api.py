@@ -252,5 +252,10 @@ app = create_app()
 
 
 def serve() -> None:
-    """Run the FastAPI service locally via Uvicorn."""
-    uvicorn.run("api_ingestion_service.api:app", host="127.0.0.1", port=8000)
+    """Run the FastAPI service via Uvicorn using validated host/port settings."""
+    config = load_config()
+    uvicorn.run(
+        "api_ingestion_service.api:app",
+        host=config.host,
+        port=config.port,
+    )

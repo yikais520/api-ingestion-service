@@ -1,0 +1,29 @@
+# Version control & editor metadata
+.git
+.gitignore
+.github
+.DS_Store
+.vscode
+.idea
+
+# Local virtual environments & Python caches
+.venv
+__pycache__
+*.py[cod]
+*$py.class
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
+
+# Secrets & local environment overrides (never bake secrets into an image)
+.env
+.env.*
+!.env.example
+
+# Tests, container orchestration, & generated local artifacts
+tests
+Dockerfile*
+docker-compose*.yml
+legacy_scripts/high_risk_report.json

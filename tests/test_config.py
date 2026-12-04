@@ -81,3 +81,30 @@ def test_config_requires_complete_oauth2_triad() -> None:
     )
     assert valid_cfg.oauth_client_secret is not None
     assert valid_cfg.oauth_client_secret.get_secret_value() == "secret-xyz"
+
+
+def test_config_server_binding_and_database_url_masking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Server host/port and SecretStr database_url load and validate cleanly."""
+    monkeypatch.setenv("INGESTION_HOST", "0.0.0.0")
+    monkeypatch.setenv("INGESTION_PORT", "8080")
+    monkeypatch.setenv(
+        "INGESTION_DATABASE_URL",
+        "postgresql://user:supersecret@db:5432/churn_db",
+    )
+
+    cfg = PipelineConfig(_env_file=None)  # type: ignore[call-arg]
+
+    assert cfg.host == "0.0.0.0"
+    assert cfg.port == 8080
+    assert cfg.database_url is not None
+    assert cfg.database_url.get_secret_value() == (
+        "postgresql://user:supersecret@db:5432/churn_db"
+    )
+    assert "supersecret" not in f"{cfg!r} {cfg.database_url}"
+
+    with pytest.raises(ValidationError):
+        PipelineConfig(_env_file=None, port=0)  # type: ignore[call-arg]
+    with pytest.raises(ValidationError):
+        PipelineConfig(_env_file=None, port=70000)  # type: ignore[call-arg]
