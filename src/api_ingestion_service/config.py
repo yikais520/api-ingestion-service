@@ -27,10 +27,17 @@ class PipelineConfig(BaseSettings):
         frozen=True,
     )
 
+    # HTTP server binding (override INGESTION_HOST=0.0.0.0 in containers)
+    host: str = "127.0.0.1"
+    port: int = Field(default=8000, ge=1, le=65535)
+
     # Local file fallback and report output
     input_path: Path = DEFAULT_INPUT_PATH
     output_path: Path = DEFAULT_OUTPUT_PATH
     log_level: LogLevel = "INFO"
+
+    # Optional PostgreSQL URL (masked via SecretStr; ready for Compose/pgvector)
+    database_url: SecretStr | None = None
 
     # Churn scoring thresholds
     high_risk_threshold: int = Field(default=70, ge=1, le=100)
