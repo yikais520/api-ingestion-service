@@ -38,6 +38,9 @@ class PipelineConfig(BaseSettings):
 
     # Optional PostgreSQL URL (masked via SecretStr; ready for Compose/pgvector)
     database_url: SecretStr | None = None
+    db_pool_min_size: int = Field(default=1, ge=1, le=50)
+    db_pool_max_size: int = Field(default=10, ge=1, le=100)
+    db_pool_timeout_seconds: float = Field(default=10.0, gt=0.0, le=60.0)
 
     # Churn scoring thresholds
     high_risk_threshold: int = Field(default=70, ge=1, le=100)
@@ -77,6 +80,9 @@ class PipelineConfig(BaseSettings):
             raise ValueError(msg)
         if self.http_backoff_min_seconds > self.http_backoff_max_seconds:
             msg = "http_backoff_min_seconds cannot exceed http_backoff_max_seconds"
+            raise ValueError(msg)
+        if self.db_pool_min_size > self.db_pool_max_size:
+            msg = "db_pool_min_size cannot exceed db_pool_max_size"
             raise ValueError(msg)
 
         oauth_fields = (
