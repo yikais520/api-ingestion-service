@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   quality-and-tests:
-    name: Lint, Type Check, and Test
+    name: Lint, Type Check, and Unit Tests
     runs-on: ubuntu-latest
 
     steps:
@@ -36,8 +36,44 @@ jobs:
       - name: Type check with mypy
         run: uv run mypy
 
-      - name: Run pytest suite
-        run: uv run pytest -v
+      - name: Run offline pytest suite
+        run: uv run pytest -v -m "not integration"
+
+  pgvector-integration:
+    name: PostgreSQL + pgvector Integration Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: ingestion
+          POSTGRES_PASSWORD: ci_password
+          POSTGRES_DB: churn_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ingestion -d churn_db"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install uv and Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync dependencies
+        run: uv sync --locked
+
+      - name: Run live pgvector integration tests
+        env:
+          TEST_DATABASE_URL: postgresql://ingestion:ci_password@127.0.0.1:5432/churn_db
+        run: uv run pytest -v -m integration
 
   docker-verify:
     name: Docker Build & Smoke Test

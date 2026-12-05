@@ -108,3 +108,13 @@ def test_config_server_binding_and_database_url_masking(
         PipelineConfig(_env_file=None, port=0)  # type: ignore[call-arg]
     with pytest.raises(ValidationError):
         PipelineConfig(_env_file=None, port=70000)  # type: ignore[call-arg]
+
+
+def test_config_rejects_inverted_db_pool_bounds() -> None:
+    """db_pool_min_size cannot exceed db_pool_max_size."""
+    with pytest.raises(ValidationError, match="db_pool_min_size"):
+        PipelineConfig(
+            _env_file=None,  # type: ignore[call-arg]
+            db_pool_min_size=12,
+            db_pool_max_size=4,
+        )

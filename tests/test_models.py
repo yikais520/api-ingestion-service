@@ -8,6 +8,8 @@ from pydantic import ValidationError
 from api_ingestion_service.models import (
     ChurnScoreRequest,
     IngestRequest,
+    KnowledgeDocumentInput,
+    KnowledgeSearchRequest,
     ScoredAccount,
     SubscriberRecord,
 )
@@ -133,3 +135,38 @@ def test_scored_account_excludes_internal_parse_error_flag_from_serialization() 
     assert account.had_parse_error is True
     assert "had_parse_error" not in account.model_dump()
     assert "had_parse_error" not in account.model_dump_json()
+
+
+def test_knowledge_contracts_validate_weights_roles_and_forbid_typos() -> None:
+    """Knowledge models enforce strict fields and positive hybrid weight sum."""
+    doc = KnowledgeDocumentInput(
+        doc_id="DOC-SAVE-1",
+        title="Magenta Max Save Offer",
+        content="Offer $15/mo loyalty credit for 12 months.",
+        doc_type="promo_offer",
+        plan_tier="Magenta Max",
+        risk_tier="HIGH",
+    )
+    assert doc.allowed_roles == ("analyst", "retention_agent", "manager")
+
+    with pytest.raises(ValidationError):
+        KnowledgeDocumentInput.model_validate(
+            {
+                "doc_id": "DOC-1",
+                "title": "Typo",
+                "content": "Body",
+                "doc_type": "playbook",
+                "unknown_key": 123,
+            }
+        )
+
+    req = KnowledgeSearchRequest(query="dropped call save credit")
+    assert req.caller_role == "analyst"
+    assert req.rrf_k == 60
+
+    with pytest.raises(ValidationError, match="vector_weight or fts_weight"):
+        KnowledgeSearchRequest(
+            query="dropped calls",
+            vector_weight=0.0,
+            fts_weight=0.0,
+        )

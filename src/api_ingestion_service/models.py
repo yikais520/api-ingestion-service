@@ -8,12 +8,15 @@ Note:
 """
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 type RiskTier = Literal["HIGH", "MEDIUM", "LOW"]
 type FlaggedRiskTier = Literal["HIGH", "MEDIUM"]
+type IngestionSource = Literal["inline_batch", "local_json", "upstream_api"]
+type KnowledgeDocType = Literal["playbook", "promo_offer", "incident_note", "policy"]
+type AccessRole = Literal["analyst", "retention_agent", "manager", "admin"]
 
 
 class SubscriberRecord(BaseModel):
@@ -83,13 +86,15 @@ class ChurnSummary(BaseModel):
 
 
 class HealthResponse(BaseModel):
-    """Liveness check payload for GET /healthz."""
+    """Liveness and optional database readiness payload for GET /healthz."""
 
     model_config = ConfigDict(frozen=True)
 
     status: Literal["ok"] = "ok"
     service: str = "api-ingestion-service"
     upstream_configured: bool
+    database_configured: bool = False
+    database_healthy: bool | None = None
 
 
 class ChurnScoreRequest(BaseModel):
@@ -125,3 +130,95 @@ class PaginatedFlaggedAccountsResponse(BaseModel):
     total_pages: int = Field(ge=0)
     has_next: bool
     items: tuple[ScoredAccount, ...]
+
+
+class KnowledgeDocumentInput(BaseModel):
+    """Inbound document contract for hybrid vector + full-text knowledge storage."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    doc_id: str = Field(min_length=1, max_length=128)
+    title: str = Field(min_length=1, max_length=256)
+    content: str = Field(min_length=1)
+    doc_type: KnowledgeDocType
+    plan_tier: str | None = Field(default=None, min_length=1, max_length=64)
+    risk_tier: RiskTier | None = None
+    allowed_roles: tuple[AccessRole, ...] = Field(
+        default=("analyst", "retention_agent", "manager"),
+        min_length=1,
+    )
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class KnowledgeUpsertRequest(BaseModel):
+    """Batch upsert payload for POST /v1/knowledge/documents."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    documents: tuple[KnowledgeDocumentInput, ...] = Field(min_length=1, max_length=100)
+
+
+class KnowledgeUpsertResponse(BaseModel):
+    """Confirmation payload returned after upserting knowledge documents."""
+
+    model_config = ConfigDict(frozen=True)
+
+    upserted_count: int = Field(ge=0)
+    doc_ids: tuple[str, ...]
+
+
+class KnowledgeSearchRequest(BaseModel):
+    """Hybrid search query combining RBAC, relational filters, FTS, and pgvector."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    query: str = Field(min_length=1, max_length=500)
+    caller_role: AccessRole = "analyst"
+    plan_tier: str | None = Field(default=None, min_length=1, max_length=64)
+    risk_tier: RiskTier | None = None
+    doc_type: KnowledgeDocType | None = None
+    created_after: datetime | None = None
+    limit: int = Field(default=5, ge=1, le=50)
+    vector_weight: float = Field(default=0.5, ge=0.0, le=1.0)
+    fts_weight: float = Field(default=0.5, ge=0.0, le=1.0)
+    rrf_k: int = Field(default=60, ge=1, le=1000)
+
+    @model_validator(mode="after")
+    def validate_weights(self) -> Self:
+        """Ensure at least one retrieval signal has non-zero weight."""
+        if self.vector_weight + self.fts_weight <= 0.0:
+            msg = "At least one of vector_weight or fts_weight must be positive"
+            raise ValueError(msg)
+        return self
+
+
+class KnowledgeSearchResult(BaseModel):
+    """Single hybrid search hit exposing lexical, vector, and fused RRF scores."""
+
+    model_config = ConfigDict(frozen=True)
+
+    doc_id: str
+    title: str
+    content: str
+    doc_type: KnowledgeDocType
+    plan_tier: str | None = None
+    risk_tier: RiskTier | None = None
+    allowed_roles: tuple[str, ...]
+    metadata: dict[str, Any]
+    created_at: datetime
+    cosine_similarity: float
+    fts_score: float
+    vec_rank: int | None = None
+    fts_rank: int | None = None
+    rrf_score: float
+
+
+class KnowledgeSearchResponse(BaseModel):
+    """Response envelope for POST /v1/knowledge/search."""
+
+    model_config = ConfigDict(frozen=True)
+
+    query: str
+    caller_role: AccessRole
+    total_results: int = Field(ge=0)
+    results: tuple[KnowledgeSearchResult, ...]
