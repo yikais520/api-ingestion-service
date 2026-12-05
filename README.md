@@ -2,17 +2,23 @@
 
 [![CI](https://github.com/yikais520/api-ingestion-service/actions/workflows/ci.yml/badge.svg)](https://github.com/yikais520/api-ingestion-service/actions/workflows/ci.yml)
 
-Production-style Python service that ingests subscriber data (from an async paginated upstream API or local JSON fallback), strips PII at the validation boundary using Pydantic v2, scores churn risk, and exposes a typed FastAPI REST API packaged in a hardened multi-stage Docker container with GitHub Actions CI.
+Production-style Python service that ingests subscriber data (from an async paginated upstream API or local JSON fallback), strips PII at the validation boundary using Pydantic v2, scores churn risk, persists runs to **PostgreSQL + `pgvector`**, and serves **SQL-level hybrid search** (`tsvector` full-text + cosine similarity + RBAC/metadata filtering via Reciprocal Rank Fusion) packaged in a hardened multi-stage Docker container with GitHub Actions CI.
 
 ## Features
 
 - **Strict Data Contracts & PII Stripping (`models.py`):** Pydantic v2 models coerce dirty numeric fields (`monthly_arpu`) via `mode="before"`, enforce `extra="forbid"` on inbound API request envelopes, and drop upstream PII (`customer_name`, `email`, `phone`) via `extra="ignore"`.
-- **Validated Configuration (`config.py`):** `pydantic-settings` (`BaseSettings`) with `INGESTION_` environment variables, `.env` loading, `SecretStr` masking (including API keys, OAuth secrets, and database URLs), and cross-field validation.
+- **Validated Configuration (`config.py`):** `pydantic-settings` (`BaseSettings`) with `INGESTION_` environment variables, `.env` loading, `SecretStr` masking (API keys, OAuth secrets, database URLs), and cross-field validation.
 - **Resilient Async Ingestion (`client.py`):** Pooled `httpx.AsyncClient`, bounded concurrent pagination (`asyncio.Semaphore` + `asyncio.gather`), and `tenacity` exponential backoff with jitter for `429`/`5xx`/timeouts while failing fast on `401`/`403`/`404`.
 - **Inbound & Outbound Auth (`auth.py`):** Constant-time `X-API-Key` guard (`secrets.compare_digest`, fail-closed `503` when unconfigured) plus a coroutine-safe `OAuth2TokenManager` with `asyncio.Lock` double-checked locking, monotonic clock expiry checks, and reactive `401` refresh.
-- **FastAPI REST API (`api.py`):** Managed `lifespan` connection pooling, `Depends()` injection, explicit `401`/`422`/`502`/`503` status mapping, and paginated/filterable flagged account reporting.
-- **Automated Testing & CI (`tests/`, `.github/workflows/ci.yml`):** Unit, async HTTP/OAuth2 mocking (`pytest-asyncio` + `respx`), FastAPI integration tests (`ASGITransport`), and Docker build/non-root/smoke-test checks enforced on every pull request alongside `ruff` and `mypy --strict`.
-- **Containerization & Local Stack (`Dockerfile`, `docker-compose.yml`, `.dockerignore`):** Two-stage `uv` + `python:3.14-slim` build with dependency layer caching, non-root `appuser` (`uid 10001`), stdlib `/healthz` `HEALTHCHECK`, and Docker Compose orchestration alongside PostgreSQL 17 (`pgvector/pgvector:pg17`).
+- **PostgreSQL + `pgvector` Hybrid Storage (`db.py`, `sql/001_init_schema.sql`, `repository.py`, `embeddings.py`):**
+  - Async `psycopg_pool.AsyncConnectionPool` with `pgvector` wire codec registration (`register_vector_async`) and credential-redacted logging.
+  - Persists scored churn runs (`churn_runs`, `scored_accounts`) and serves SQL-filtered/paginated `/v1/churn/flagged` queries (with graceful stateless fallback when `INGESTION_DATABASE_URL` is unset).
+  - Hybrid `retention_knowledge` table combining relational metadata (`plan_tier`, `risk_tier`, `doc_type`, `created_at`), RBAC array permissions (`GIN (allowed_roles)`), weighted full-text search (`STORED` `tsvector` + `GIN`), and `vector(128)` embeddings (`HNSW vector_cosine_ops`).
+  - Single-query SQL hybrid search (`HYBRID_SEARCH_SQL`) applying RBAC and relational pre-filters *before* ranking, then fusing OR-relaxed `ts_rank_cd` and cosine similarity (`<=>`) via weighted **Reciprocal Rank Fusion (RRF)**.
+  - Pluggable `EmbeddingProvider` `Protocol` with an offline deterministic `HashedNgramEmbedder` (unit L2-normalized, zero-vector-safe).
+- **FastAPI REST API (`api.py`):** Managed `AsyncExitStack` lifespan for HTTP + DB pools, `Depends()` injection, `/healthz` DB readiness probing, and explicit `401`/`422`/`502`/`503` status mapping.
+- **Automated Testing & CI (`tests/`, `.github/workflows/ci.yml`):** Unit tests, async HTTP/OAuth2 mocking (`respx`), FastAPI tests (`ASGITransport`), **live `pgvector/pgvector:pg17` integration tests**, and Docker build/non-root/smoke checks enforced on every PR alongside `ruff` and `mypy --strict`.
+- **Containerization & Local Stack (`Dockerfile`, `docker-compose.yml`, `.dockerignore`):** Two-stage `uv` + `python:3.14-slim` build with dependency layer caching, non-root `appuser` (`uid 10001`), stdlib `/healthz` `HEALTHCHECK`, and Docker Compose orchestration alongside `pgvector/pgvector:pg17`.
 
 ## Quickstart (Local `uv`)
 
@@ -26,36 +32,65 @@ uv run api-ingestion-server
 
 Interactive OpenAPI docs are available at `http://127.0.0.1:8000/docs`.
 
-## Docker & Docker Compose
+## Docker & Docker Compose (API + PostgreSQL `pgvector`)
 
-### Run the full local stack (API + PostgreSQL with `pgvector`)
+### Run the full local stack
 
 ```bash
 cp .env.example .env   # optional; sensible local defaults are provided
 docker compose up -d --build --wait
 ```
 
-Verify the containerized stack:
+Verify the containerized stack end-to-end:
 
 ```bash
-# Public liveness probe
+# 1. Public liveness + PostgreSQL readiness probe
 curl -s http://127.0.0.1:8000/healthz
 
-# Trigger ingestion & churn scoring (uses X-API-Key from .env or default)
+# 2. Trigger ingestion & churn scoring (persisted to churn_runs + scored_accounts)
 curl -s -X POST http://127.0.0.1:8000/v1/churn/ingest \
   -H "Content-Type: application/json" \
   -H "X-API-Key: replace-with-local-service-key" \
   -d '{"persist_report": true}'
 
-# Query paginated flagged accounts
-curl -s "http://127.0.0.1:8000/v1/churn/flagged?page=1&page_size=5" \
+# 3. Query paginated, SQL-filtered flagged accounts
+curl -s "http://127.0.0.1:8000/v1/churn/flagged?page=1&page_size=5&plan_tier=Magenta%20Max" \
   -H "X-API-Key: replace-with-local-service-key"
 
-# Inspect container health & logs
+# 4. Upsert retention knowledge documents into pgvector
+curl -s -X POST http://127.0.0.1:8000/v1/knowledge/documents \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: replace-with-local-service-key" \
+  -d '{
+    "documents": [
+      {
+        "doc_id": "PB-MM-DROPPED",
+        "title": "Magenta Max Dropped Call Save Playbook",
+        "content": "Offer promo code SAVE20 ($20/mo loyalty credit for 12 months) for high-risk Magenta Max subscribers with dropped calls.",
+        "doc_type": "playbook",
+        "plan_tier": "Magenta Max",
+        "risk_tier": "HIGH",
+        "allowed_roles": ["analyst", "retention_agent", "manager"],
+        "metadata": {"promo_code": "SAVE20"}
+      }
+    ]
+  }'
+
+# 5. Execute RBAC + metadata-filtered SQL hybrid search (tsvector + pgvector RRF)
+curl -s -X POST http://127.0.0.1:8000/v1/knowledge/search \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: replace-with-local-service-key" \
+  -d '{
+    "query": "Magenta Max dropped calls SAVE20",
+    "caller_role": "analyst",
+    "plan_tier": "Magenta Max",
+    "risk_tier": "HIGH",
+    "limit": 5
+  }'
+
+# Inspect container health, logs, or tear down (add -v to wipe Postgres volume)
 docker compose ps
 docker compose logs -f api
-
-# Tear down (add -v to also delete the Postgres volume)
 docker compose down
 ```
 
@@ -67,10 +102,16 @@ docker compose down
 - **Secret hygiene:** `.dockerignore` blocks `.env`, `.git`, caches, and tests from entering the build context; runtime secrets are injected via environment variables.
 - **Graceful shutdown & health probing:** Uses exec-form `CMD ["api-ingestion-server"]` for direct `SIGTERM` delivery and a Python stdlib `HEALTHCHECK` against `/healthz` without installing `curl`.
 
-## Quality Checks
+## Quality Checks & Integration Tests
 
 ```bash
+# Offline lint, strict typing, and unit tests
 uv run ruff check src tests
 uv run mypy
-uv run pytest -v
+uv run pytest -v -m "not integration"
+
+# Live PostgreSQL + pgvector integration tests (requires Docker)
+docker compose up -d --wait db
+TEST_DATABASE_URL=postgresql://ingestion:localdevpassword@127.0.0.1:5432/churn_db \
+  uv run pytest -v -m integration
 ```
