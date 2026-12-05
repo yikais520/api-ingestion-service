@@ -58,3 +58,6 @@ files = ["src"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "integration: tests requiring a live PostgreSQL + pgvector database (TEST_DATABASE_URL)",
+]
