@@ -141,14 +141,23 @@ ON CONFLICT (doc_id) DO UPDATE SET
 """
 
 # Single-query hybrid retrieval:
-# 1) Apply RBAC permission & relational metadata filters BEFORE ranking so
+# 1) Build an OR-relaxed tsquery from plainto_tsquery so natural-language
+#    multi-word queries do not collapse to 0 FTS hits when one term is absent,
+#    while avoiding double-stemming and remaining safe on arbitrary punctuation.
+# 2) Apply RBAC permission & relational metadata filters BEFORE ranking so
 #    unauthorized documents never influence scores or leak into candidate sets.
-# 2) Rank candidates by pgvector cosine distance (<=>) and PostgreSQL full-text
-#    search (ts_rank_cd + websearch_to_tsquery).
-# 3) Fuse both rankings via weighted Reciprocal Rank Fusion (RRF), avoiding raw
-#    score scale mismatch between unbounded ts_rank_cd and bounded cosine similarity.
+# 3) Rank candidates by pgvector cosine distance (<=>) and PostgreSQL full-text
+#    search (ts_rank_cd), then fuse via weighted Reciprocal Rank Fusion (RRF).
 HYBRID_SEARCH_SQL = """
-WITH filtered AS (
+WITH parsed_query AS (
+    SELECT
+        replace(
+            plainto_tsquery('english', %(query_text)s)::text,
+            ' & ',
+            ' | '
+        )::tsquery AS tsq
+),
+filtered AS (
     SELECT
         doc_id,
         title,
@@ -190,22 +199,15 @@ vector_ranked AS (
 ),
 fts_ranked AS (
     SELECT
-        doc_id,
-        ts_rank_cd(
-            search_tsv,
-            websearch_to_tsquery('english', %(query_text)s)
-        )::double precision AS fts_score,
+        f.doc_id,
+        ts_rank_cd(f.search_tsv, q.tsq)::double precision AS fts_score,
         ROW_NUMBER() OVER (
-            ORDER BY
-                ts_rank_cd(
-                    search_tsv,
-                    websearch_to_tsquery('english', %(query_text)s)
-                ) DESC,
-                doc_id ASC
+            ORDER BY ts_rank_cd(f.search_tsv, q.tsq) DESC, f.doc_id ASC
         ) AS fts_rank
-    FROM filtered
-    WHERE search_tsv @@ websearch_to_tsquery('english', %(query_text)s)
-    ORDER BY fts_score DESC, doc_id ASC
+    FROM filtered f
+    CROSS JOIN parsed_query q
+    WHERE f.search_tsv @@ q.tsq
+    ORDER BY fts_score DESC, f.doc_id ASC
     LIMIT %(candidate_limit)s
 ),
 fused AS (
