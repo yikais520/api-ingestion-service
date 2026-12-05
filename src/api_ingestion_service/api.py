@@ -1,12 +1,13 @@
-"""FastAPI application exposing churn scoring, ingestion, and reporting endpoints."""
+"""FastAPI service for churn scoring, ingestion, and hybrid knowledge search."""
 
 import logging
 import math
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Annotated, cast
 
 import httpx
+import psycopg
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Security, status
 from pydantic import ValidationError
@@ -18,6 +19,8 @@ from api_ingestion_service.client import (
     TransientAPIError,
 )
 from api_ingestion_service.config import PipelineConfig, load_config
+from api_ingestion_service.db import DatabaseManager
+from api_ingestion_service.embeddings import EmbeddingProvider, HashedNgramEmbedder
 from api_ingestion_service.loader import load_subscribers, save_churn_summary
 from api_ingestion_service.logging_config import configure_logging
 from api_ingestion_service.models import (
@@ -25,9 +28,15 @@ from api_ingestion_service.models import (
     ChurnSummary,
     FlaggedRiskTier,
     HealthResponse,
+    IngestionSource,
     IngestRequest,
+    KnowledgeSearchRequest,
+    KnowledgeSearchResponse,
+    KnowledgeUpsertRequest,
+    KnowledgeUpsertResponse,
     PaginatedFlaggedAccountsResponse,
 )
+from api_ingestion_service.repository import ChurnRepository, KnowledgeRepository
 from api_ingestion_service.scoring import build_churn_summary
 
 logger = logging.getLogger(__name__)
@@ -51,6 +60,30 @@ def get_api_client(request: Request) -> SubscriberAPIClient | None:
     )
 
 
+def get_db(request: Request) -> DatabaseManager | None:
+    """Return the shared PostgreSQL DatabaseManager if configured."""
+    return cast(
+        DatabaseManager | None,
+        getattr(request.app.state, "db", None),
+    )
+
+
+def get_churn_repo(request: Request) -> ChurnRepository | None:
+    """Return the PostgreSQL ChurnRepository when database persistence is enabled."""
+    return cast(
+        ChurnRepository | None,
+        getattr(request.app.state, "churn_repo", None),
+    )
+
+
+def get_knowledge_repo(request: Request) -> KnowledgeRepository | None:
+    """Return the pgvector KnowledgeRepository when database persistence is enabled."""
+    return cast(
+        KnowledgeRepository | None,
+        getattr(request.app.state, "knowledge_repo", None),
+    )
+
+
 def require_api_key(
     provided_key: Annotated[str | None, Security(api_key_header)],
     config: Annotated[PipelineConfig, Depends(get_config)],
@@ -63,6 +96,7 @@ def create_app(
     *,
     config_override: PipelineConfig | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    embedder: EmbeddingProvider | None = None,
 ) -> FastAPI:
     """Build and configure the FastAPI application with managed lifespan."""
 
@@ -72,28 +106,62 @@ def create_app(
         configure_logging(config.log_level)
         application.state.config = config
         application.state.latest_summary = None
+        application.state.api_client = None
+        application.state.db = None
+        application.state.churn_repo = None
+        application.state.knowledge_repo = None
 
-        if config.api_base_url is not None:
-            logger.info(
-                "Opening shared SubscriberAPIClient pool for %s",
-                config.api_base_url,
-            )
-            async with SubscriberAPIClient(config, transport=transport) as client:
+        resolved_embedder: EmbeddingProvider = (
+            embedder if embedder is not None else HashedNgramEmbedder()
+        )
+
+        async with AsyncExitStack() as stack:
+            if config.api_base_url is not None:
+                logger.info(
+                    "Opening shared SubscriberAPIClient pool for %s",
+                    config.api_base_url,
+                )
+                client = await stack.enter_async_context(
+                    SubscriberAPIClient(config, transport=transport)
+                )
                 application.state.api_client = client
-                yield
-            application.state.api_client = None
-            logger.info("Closed shared SubscriberAPIClient pool")
-        else:
-            application.state.api_client = None
-            logger.info("Started API service in local JSON fallback mode")
+            else:
+                logger.info("Started API service in local JSON fallback mode")
+
+            if config.database_url is not None:
+                db = await stack.enter_async_context(
+                    DatabaseManager(
+                        config.database_url.get_secret_value(),
+                        min_size=config.db_pool_min_size,
+                        max_size=config.db_pool_max_size,
+                        timeout=config.db_pool_timeout_seconds,
+                    )
+                )
+                application.state.db = db
+                application.state.churn_repo = ChurnRepository(db)
+                application.state.knowledge_repo = KnowledgeRepository(
+                    db,
+                    resolved_embedder,
+                )
+            else:
+                logger.info(
+                    "No database_url configured; using in-memory churn state only"
+                )
+
             yield
+
+        application.state.api_client = None
+        application.state.db = None
+        application.state.churn_repo = None
+        application.state.knowledge_repo = None
+        logger.info("Completed graceful shutdown of shared application pools")
 
     application = FastAPI(
         title="Subscriber Churn API Ingestion Service",
-        version="0.1.0",
+        version="0.2.0",
         description=(
-            "Async subscriber ingestion and churn-risk scoring API with "
-            "Pydantic v2 PII stripping, X-API-Key auth, and OAuth2 token refresh."
+            "Async subscriber ingestion, churn-risk scoring, PostgreSQL persistence, "
+            "and pgvector + tsvector hybrid knowledge search API."
         ),
         lifespan=lifespan,
     )
@@ -106,9 +174,16 @@ def create_app(
     )
     async def healthz(
         config: Annotated[PipelineConfig, Depends(get_config)],
+        db: Annotated[DatabaseManager | None, Depends(get_db)],
     ) -> HealthResponse:
-        """Unauthenticated liveness probe for load balancers and monitors."""
-        return HealthResponse(upstream_configured=config.api_base_url is not None)
+        """Unauthenticated liveness probe with optional PostgreSQL readiness status."""
+        db_configured = config.database_url is not None
+        db_healthy = await db.ping() if db is not None else None
+        return HealthResponse(
+            upstream_configured=config.api_base_url is not None,
+            database_configured=db_configured,
+            database_healthy=db_healthy,
+        )
 
     @application.post(
         "/v1/churn/score",
@@ -121,10 +196,22 @@ def create_app(
         payload: ChurnScoreRequest,
         request: Request,
         config: Annotated[PipelineConfig, Depends(get_config)],
+        churn_repo: Annotated[ChurnRepository | None, Depends(get_churn_repo)],
     ) -> ChurnSummary:
-        """Validate, strip PII from, and score a caller-supplied subscriber batch."""
+        """Validate, strip PII from, score, and optionally persist a batch."""
         summary = build_churn_summary(payload.subscribers, config)
         request.app.state.latest_summary = summary
+
+        if churn_repo is not None:
+            try:
+                await churn_repo.save_run(summary, source="inline_batch")
+            except psycopg.Error as exc:
+                logger.error("Failed to persist scored batch to PostgreSQL: %s", exc)
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Database is temporarily unavailable",
+                ) from exc
+
         logger.info(
             "Scored inline batch (processed=%d, flagged=%d, parse_errors=%d)",
             summary.total_processed,
@@ -144,10 +231,13 @@ def create_app(
         request: Request,
         config: Annotated[PipelineConfig, Depends(get_config)],
         api_client: Annotated[SubscriberAPIClient | None, Depends(get_api_client)],
+        churn_repo: Annotated[ChurnRepository | None, Depends(get_churn_repo)],
         payload: IngestRequest | None = None,
     ) -> ChurnSummary:
         """Pull subscribers from the configured source and return a churn summary."""
+        source: IngestionSource
         if api_client is not None:
+            source = "upstream_api"
             try:
                 subscribers = await api_client.fetch_all_subscribers()
             except PermanentAPIError as exc:
@@ -163,6 +253,7 @@ def create_app(
                     detail="Upstream subscriber API is temporarily unavailable",
                 ) from exc
         else:
+            source = "local_json"
             try:
                 subscribers = load_subscribers(config.input_path)
             except FileNotFoundError as exc:
@@ -181,6 +272,16 @@ def create_app(
         summary = build_churn_summary(subscribers, config)
         request.app.state.latest_summary = summary
 
+        if churn_repo is not None:
+            try:
+                await churn_repo.save_run(summary, source=source)
+            except psycopg.Error as exc:
+                logger.error("Failed to persist ingested run to PostgreSQL: %s", exc)
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Database is temporarily unavailable",
+                ) from exc
+
         if payload is not None and payload.persist_report:
             save_churn_summary(summary, config.output_path)
 
@@ -195,6 +296,7 @@ def create_app(
     )
     async def list_flagged_accounts(
         request: Request,
+        churn_repo: Annotated[ChurnRepository | None, Depends(get_churn_repo)],
         page: Annotated[
             int,
             Query(ge=1, description="1-indexed page number"),
@@ -207,8 +309,27 @@ def create_app(
             FlaggedRiskTier | None,
             Query(description="Optional filter for HIGH or MEDIUM risk accounts"),
         ] = None,
+        plan_tier: Annotated[
+            str | None,
+            Query(min_length=1, description="Optional filter by subscriber plan tier"),
+        ] = None,
     ) -> PaginatedFlaggedAccountsResponse:
-        """Return a paginated slice of flagged accounts from the latest run."""
+        """Return a paginated slice of flagged accounts from Postgres or memory."""
+        if churn_repo is not None:
+            try:
+                return await churn_repo.list_flagged_accounts(
+                    page=page,
+                    page_size=page_size,
+                    risk_tier=risk_tier,
+                    plan_tier=plan_tier,
+                )
+            except psycopg.Error as exc:
+                logger.error("Failed to query flagged accounts from Postgres: %s", exc)
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Database is temporarily unavailable",
+                ) from exc
+
         latest_summary = cast(
             ChurnSummary | None,
             getattr(request.app.state, "latest_summary", None),
@@ -229,6 +350,10 @@ def create_app(
             accounts = tuple(
                 account for account in accounts if account.risk_tier == risk_tier
             )
+        if plan_tier is not None:
+            accounts = tuple(
+                account for account in accounts if account.plan_tier == plan_tier
+            )
 
         total_items = len(accounts)
         total_pages = math.ceil(total_items / page_size) if total_items > 0 else 0
@@ -243,6 +368,84 @@ def create_app(
             total_pages=total_pages,
             has_next=page < total_pages,
             items=accounts[start:end],
+        )
+
+    @application.post(
+        "/v1/knowledge/documents",
+        response_model=KnowledgeUpsertResponse,
+        tags=["Knowledge"],
+        summary="Upsert retention playbooks and notes with pgvector embeddings",
+        dependencies=[Depends(require_api_key)],
+    )
+    async def upsert_knowledge_documents(
+        payload: KnowledgeUpsertRequest,
+        knowledge_repo: Annotated[
+            KnowledgeRepository | None,
+            Depends(get_knowledge_repo),
+        ],
+    ) -> KnowledgeUpsertResponse:
+        """Embed and upsert retention knowledge documents into PostgreSQL + pgvector."""
+        if knowledge_repo is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    "Knowledge store requires INGESTION_DATABASE_URL "
+                    "to be configured"
+                ),
+            )
+
+        try:
+            doc_ids = await knowledge_repo.upsert_documents(payload.documents)
+        except psycopg.Error as exc:
+            logger.error("Failed to upsert knowledge documents: %s", exc)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Database is temporarily unavailable",
+            ) from exc
+
+        return KnowledgeUpsertResponse(
+            upserted_count=len(doc_ids),
+            doc_ids=doc_ids,
+        )
+
+    @application.post(
+        "/v1/knowledge/search",
+        response_model=KnowledgeSearchResponse,
+        tags=["Knowledge"],
+        summary="Hybrid vector + full-text search with RBAC and metadata filters",
+        dependencies=[Depends(require_api_key)],
+    )
+    async def search_knowledge_documents(
+        payload: KnowledgeSearchRequest,
+        knowledge_repo: Annotated[
+            KnowledgeRepository | None,
+            Depends(get_knowledge_repo),
+        ],
+    ) -> KnowledgeSearchResponse:
+        """Execute SQL-level RRF hybrid search across retention knowledge documents."""
+        if knowledge_repo is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    "Knowledge store requires INGESTION_DATABASE_URL "
+                    "to be configured"
+                ),
+            )
+
+        try:
+            results = await knowledge_repo.hybrid_search(payload)
+        except psycopg.Error as exc:
+            logger.error("Hybrid knowledge search query failed: %s", exc)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Database is temporarily unavailable",
+            ) from exc
+
+        return KnowledgeSearchResponse(
+            query=payload.query,
+            caller_role=payload.caller_role,
+            total_results=len(results),
+            results=results,
         )
 
     return application

@@ -75,6 +75,8 @@ async def test_healthz_is_public_and_reports_upstream_mode() -> None:
         "status": "ok",
         "service": "api-ingestion-service",
         "upstream_configured": False,
+        "database_configured": False,
+        "database_healthy": None,
     }
 
     async with _test_client(_make_config(api_base_url=BASE_URL)) as client:
@@ -89,6 +91,21 @@ async def test_healthz_is_public_and_reports_upstream_mode() -> None:
         ("POST", "/v1/churn/score", {"subscribers": [_raw_subscriber("ACC-1")]}),
         ("POST", "/v1/churn/ingest", {}),
         ("GET", "/v1/churn/flagged", None),
+        (
+            "POST",
+            "/v1/knowledge/documents",
+            {
+                "documents": [
+                    {
+                        "doc_id": "DOC-1",
+                        "title": "Save Offer",
+                        "content": "Offer 20% discount for high-risk accounts.",
+                        "doc_type": "playbook",
+                    }
+                ]
+            },
+        ),
+        ("POST", "/v1/knowledge/search", {"query": "retention save offer"}),
     ],
 )
 async def test_protected_routes_require_valid_api_key(
@@ -293,6 +310,20 @@ async def test_flagged_accounts_pagination_filtering_and_validation() -> None:
         )
         assert [i["account_id"] for i in med_only.json()["items"]] == ["ACC-M1"]
 
+        plan_only = await client.get(
+            "/v1/churn/flagged",
+            headers=AUTH_HEADERS,
+            params={"plan_tier": "Magenta Max"},
+        )
+        assert plan_only.json()["total_items"] == 3
+
+        no_plan_match = await client.get(
+            "/v1/churn/flagged",
+            headers=AUTH_HEADERS,
+            params={"plan_tier": "Essentials"},
+        )
+        assert no_plan_match.json()["total_items"] == 0
+
         bad_tier = await client.get(
             "/v1/churn/flagged",
             headers=AUTH_HEADERS,
@@ -307,7 +338,34 @@ async def test_flagged_accounts_pagination_filtering_and_validation() -> None:
         assert bad_page.status_code == 422
 
 
-async def test_openapi_schema_exposes_all_four_routes() -> None:
+async def test_knowledge_routes_return_503_when_database_unconfigured() -> None:
+    """Knowledge upsert and hybrid search fail cleanly with 503 without a DB."""
+    async with _test_client(_make_config()) as client:
+        upsert = await client.post(
+            "/v1/knowledge/documents",
+            headers=AUTH_HEADERS,
+            json={
+                "documents": [
+                    {
+                        "doc_id": "DOC-1",
+                        "title": "Magenta Max Save Playbook",
+                        "content": "Offer 12-month loyalty credit for dropped calls.",
+                        "doc_type": "playbook",
+                    }
+                ]
+            },
+        )
+        search = await client.post(
+            "/v1/knowledge/search",
+            headers=AUTH_HEADERS,
+            json={"query": "dropped calls loyalty credit"},
+        )
+
+    assert upsert.status_code == 503
+    assert search.status_code == 503
+
+
+async def test_openapi_schema_exposes_all_six_routes() -> None:
     """OpenAPI schema documents all expected endpoints."""
     async with _test_client(_make_config()) as client:
         resp = await client.get("/openapi.json")
@@ -318,4 +376,6 @@ async def test_openapi_schema_exposes_all_four_routes() -> None:
         "/v1/churn/score",
         "/v1/churn/ingest",
         "/v1/churn/flagged",
+        "/v1/knowledge/documents",
+        "/v1/knowledge/search",
     }.issubset(paths)

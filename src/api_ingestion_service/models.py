@@ -86,13 +86,15 @@ class ChurnSummary(BaseModel):
 
 
 class HealthResponse(BaseModel):
-    """Liveness check payload for GET /healthz."""
+    """Liveness and optional database readiness payload for GET /healthz."""
 
     model_config = ConfigDict(frozen=True)
 
     status: Literal["ok"] = "ok"
     service: str = "api-ingestion-service"
     upstream_configured: bool
+    database_configured: bool = False
+    database_healthy: bool | None = None
 
 
 class ChurnScoreRequest(BaseModel):
