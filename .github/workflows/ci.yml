@@ -102,7 +102,9 @@ jobs:
         run: |
           docker run -d --name api-ci-smoke \
             -p 8000:8000 \
-            -e INGESTION_SERVICE_API_KEY=ci-smoke-key \
+            -e INGESTION_ENVIRONMENT=production \
+            -e INGESTION_LOG_FORMAT=json \
+            -e INGESTION_SERVICE_API_KEY=ci-smoke-production-key-123456 \
             api-ingestion-service:ci
 
           for i in $(seq 1 15); do
@@ -119,9 +121,37 @@ jobs:
 
           curl -fsS -X POST http://127.0.0.1:8000/v1/churn/ingest \
             -H "Content-Type: application/json" \
-            -H "X-API-Key: ci-smoke-key" \
+            -H "X-API-Key: ci-smoke-production-key-123456" \
+            -H "X-Request-ID: ci-smoke-trace-001" \
             -d '{"persist_report": true}'
+
+          docker logs api-ci-smoke | grep -q '"request_id":"ci-smoke-trace-001"'
 
       - name: Clean up smoke test container
         if: always()
         run: docker rm -f api-ci-smoke || true
+
+  terraform-validate:
+    name: Azure Terraform Format & Validate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.9"
+
+      - name: Check Terraform formatting
+        working-directory: infra/azure
+        run: terraform fmt -check -recursive
+
+      - name: Initialize Terraform without backend
+        working-directory: infra/azure
+        run: terraform init -backend=false
+
+      - name: Validate Azure Terraform configuration
+        working-directory: infra/azure
+        run: terraform validate

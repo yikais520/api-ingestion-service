@@ -7,7 +7,8 @@ Production-style Python service that ingests subscriber data (from an async pagi
 ## Features
 
 - **Strict Data Contracts & PII Stripping (`models.py`):** Pydantic v2 models coerce dirty numeric fields (`monthly_arpu`) via `mode="before"`, enforce `extra="forbid"` on inbound API request envelopes, and drop upstream PII (`customer_name`, `email`, `phone`) via `extra="ignore"`.
-- **Validated Configuration (`config.py`):** `pydantic-settings` (`BaseSettings`) with `INGESTION_` environment variables, `.env` loading, `SecretStr` masking (API keys, OAuth secrets, database URLs), and cross-field validation.
+- **Validated Configuration (`config.py`):** `pydantic-settings` (`BaseSettings`) with `INGESTION_` environment variables, `SecretStr` masking, `.env` loading **disabled in `production`** (secrets must come from cloud injection), strong production API key validation, and cross-field bounds checks.
+- **Structured Cloud Observability (`logging_config.py`, `api.py`):** Single-line JSON `stdout` logging (`INGESTION_LOG_FORMAT=json` / auto in staging & production), `ContextVar`-propagated `X-Request-ID` correlation headers, and PII/secret-free HTTP access telemetry ready for Azure Log Analytics KQL queries.
 - **Resilient Async Ingestion (`client.py`):** Pooled `httpx.AsyncClient`, bounded concurrent pagination (`asyncio.Semaphore` + `asyncio.gather`), and `tenacity` exponential backoff with jitter for `429`/`5xx`/timeouts while failing fast on `401`/`403`/`404`.
 - **Inbound & Outbound Auth (`auth.py`):** Constant-time `X-API-Key` guard (`secrets.compare_digest`, fail-closed `503` when unconfigured) plus a coroutine-safe `OAuth2TokenManager` with `asyncio.Lock` double-checked locking, monotonic clock expiry checks, and reactive `401` refresh.
 - **PostgreSQL + `pgvector` Hybrid Storage (`db.py`, `sql/001_init_schema.sql`, `repository.py`, `embeddings.py`):**
@@ -19,6 +20,7 @@ Production-style Python service that ingests subscriber data (from an async pagi
 - **FastAPI REST API (`api.py`):** Managed `AsyncExitStack` lifespan for HTTP + DB pools, `Depends()` injection, `/healthz` DB readiness probing, and explicit `401`/`422`/`502`/`503` status mapping.
 - **Automated Testing & CI (`tests/`, `.github/workflows/ci.yml`):** Unit tests, async HTTP/OAuth2 mocking (`respx`), FastAPI tests (`ASGITransport`), **live `pgvector/pgvector:pg17` integration tests**, and Docker build/non-root/smoke checks enforced on every PR alongside `ruff` and `mypy --strict`.
 - **Containerization & Local Stack (`Dockerfile`, `docker-compose.yml`, `.dockerignore`):** Two-stage `uv` + `python:3.14-slim` build with dependency layer caching, non-root `appuser` (`uid 10001`), stdlib `/healthz` `HEALTHCHECK`, and Docker Compose orchestration alongside `pgvector/pgvector:pg17`.
+- **Azure Cloud Deployment & IaC (`infra/azure/`, `docs/azure-deployment.md`, `.github/workflows/publish-image.yml`):** Scale-to-zero **Azure Container Apps** (`min_replicas = 0`), **User-Assigned Managed Identity** with least-privilege **`Key Vault Secrets User`** RBAC, **Azure Key Vault** secret references (zero `.env` or plaintext secrets in Terraform state), **Log Analytics + Application Insights**, free `ghcr.io` `linux/amd64` publishing, and optional passwordless GitHub OIDC rollouts.
 
 ## Quickstart (Local `uv`)
 
@@ -101,6 +103,16 @@ docker compose down
 - **Least privilege:** Runs as dedicated non-root system user `appuser` (`uid=10001`).
 - **Secret hygiene:** `.dockerignore` blocks `.env`, `.git`, caches, and tests from entering the build context; runtime secrets are injected via environment variables.
 - **Graceful shutdown & health probing:** Uses exec-form `CMD ["api-ingestion-server"]` for direct `SIGTERM` delivery and a Python stdlib `HEALTHCHECK` against `/healthz` without installing `curl`.
+
+## Cloud Deployment (Azure Container Apps + Key Vault + Neon/Supabase)
+
+Production infrastructure is defined as Terraform under `infra/azure/` and validated on every pull request in GitHub Actions (`terraform fmt -check` + `terraform validate`).
+
+- **Zero `.env` in production:** `INGESTION_ENVIRONMENT=production` disables `.env` file loading and enforces strong injected API keys.
+- **Least-privilege IAM:** User-Assigned Managed Identity receives only `Key Vault Secrets User` on the single Key Vault.
+- **Cost efficiency:** Consumption Container Apps (`min_replicas = 0`) + free `ghcr.io` images + free-tier Neon/Supabase `pgvector` keeps idle portfolio hosting near **$0/month**.
+
+See [`docs/azure-deployment.md`](docs/azure-deployment.md) for the complete 2-stage deployment steps, KQL Log Analytics queries, and passwordless GitHub OIDC setup.
 
 ## Quality Checks & Integration Tests
 
