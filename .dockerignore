@@ -22,8 +22,10 @@ htmlcov
 .env.*
 !.env.example
 
-# Tests, container orchestration, & generated local artifacts
+# Tests, infra, docs, container orchestration, & generated local artifacts
 tests
+infra
+docs
 Dockerfile*
 docker-compose*.yml
 legacy_scripts/high_risk_report.json

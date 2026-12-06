@@ -1,5 +1,7 @@
 """Unit tests for pydantic-settings configuration and cross-field validation."""
 
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
@@ -118,3 +120,68 @@ def test_config_rejects_inverted_db_pool_bounds() -> None:
             db_pool_min_size=12,
             db_pool_max_size=4,
         )
+
+
+def test_production_ignores_dotenv_file_and_uses_cloud_env_vars(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Production mode refuses .env files so secrets come only from env injection."""
+    (tmp_path / ".env").write_text(
+        "INGESTION_SERVICE_API_KEY=from-dotenv-file-should-be-ignored-12345\n"
+        "INGESTION_LOG_LEVEL=DEBUG\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("INGESTION_ENVIRONMENT", "production")
+    monkeypatch.delenv("INGESTION_SERVICE_API_KEY", raising=False)
+    monkeypatch.delenv("INGESTION_LOG_LEVEL", raising=False)
+
+    # Without env-injected key, production fails instead of reading .env
+    with pytest.raises(ValidationError, match="service_api_key must be configured"):
+        PipelineConfig()
+
+    monkeypatch.setenv("INGESTION_SERVICE_API_KEY", "kv-injected-prod-secret-9999")
+    cfg = PipelineConfig()
+    assert cfg.environment == "production"
+    assert cfg.log_level == "INFO"
+    assert cfg.effective_log_format == "json"
+    assert cfg.service_api_key is not None
+    assert cfg.service_api_key.get_secret_value() == "kv-injected-prod-secret-9999"
+
+
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        "short-key",
+        "replace-with-local-service-key",
+        "test-service-key",
+    ],
+)
+def test_production_rejects_weak_or_placeholder_api_key(bad_key: str) -> None:
+    """Production mode fails fast if service_api_key is short or a placeholder."""
+    with pytest.raises(ValidationError, match="at least 16 characters"):
+        PipelineConfig(
+            _env_file=None,  # type: ignore[call-arg]
+            environment="production",
+            service_api_key=bad_key,  # type: ignore[arg-type]
+        )
+
+
+def test_effective_log_format_auto_switches_by_environment() -> None:
+    """log_format='auto' emits text in development and JSON in staging/production."""
+    dev_cfg = PipelineConfig(_env_file=None)  # type: ignore[call-arg]
+    assert dev_cfg.effective_log_format == "text"
+
+    staging_cfg = PipelineConfig(
+        _env_file=None,  # type: ignore[call-arg]
+        environment="staging",
+    )
+    assert staging_cfg.effective_log_format == "json"
+
+    explicit_json = PipelineConfig(
+        _env_file=None,  # type: ignore[call-arg]
+        environment="development",
+        log_format="json",
+    )
+    assert explicit_json.effective_log_format == "json"

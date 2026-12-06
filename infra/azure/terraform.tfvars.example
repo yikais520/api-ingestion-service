@@ -1,0 +1,22 @@
+# Copy to terraform.tfvars (gitignored) and customize non-secret deployment settings.
+# NEVER put API keys or database URLs in terraform.tfvars — populate them directly in Key Vault.
+
+project_name    = "api-ingestion"
+project_short   = "apiingest"
+environment     = "prod"
+location        = "westus2"
+container_image = "ghcr.io/yikais520/api-ingestion-service:latest"
+
+# Scale-to-zero consumption tier (~$0/mo when idle)
+cpu          = 0.25
+memory       = "0.5Gi"
+min_replicas = 0
+max_replicas = 3
+
+# Set true once you have stored 'database-url' (Neon/Supabase pgvector) in Key Vault
+enable_database_secret = true
+
+# Optional FinOps alert (uncomment and set your email)
+# monthly_budget_usd = 10
+# budget_alert_email = "you@example.com"
+# budget_start_date  = "2026-12-01T00:00:00Z"

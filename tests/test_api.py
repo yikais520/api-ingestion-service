@@ -379,3 +379,36 @@ async def test_openapi_schema_exposes_all_six_routes() -> None:
         "/v1/knowledge/documents",
         "/v1/knowledge/search",
     }.issubset(paths)
+
+
+async def test_request_id_middleware_echoes_and_mints_correlation_headers(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Middleware returns X-Request-ID and emits structured JSON access logs."""
+    cfg = _make_config(log_format="json")
+    async with _test_client(cfg) as client:
+        minted_resp = await client.get("/healthz")
+        echoed_resp = await client.get(
+            "/v1/churn/flagged",
+            headers={**AUTH_HEADERS, "X-Request-ID": "trace-azure-001"},
+        )
+
+    assert len(minted_resp.headers["X-Request-ID"]) == 32
+    assert echoed_resp.status_code == 200
+    assert echoed_resp.headers["X-Request-ID"] == "trace-azure-001"
+
+    captured = capsys.readouterr()
+    lines = [json.loads(line) for line in captured.out.splitlines() if line.strip()]
+    access_events = [
+        entry
+        for entry in lines
+        if entry.get("message") == "HTTP request completed"
+        and entry.get("request_id") == "trace-azure-001"
+    ]
+    assert len(access_events) == 1
+    assert access_events[0]["method"] == "GET"
+    assert access_events[0]["path"] == "/v1/churn/flagged"
+    assert access_events[0]["status_code"] == 200
+    assert isinstance(access_events[0]["duration_ms"], float)
+    # Inbound API key must never appear in stdout JSON logs
+    assert API_KEY not in captured.out
