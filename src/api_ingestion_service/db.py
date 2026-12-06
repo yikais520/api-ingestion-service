@@ -97,6 +97,7 @@ class DatabaseManager:
                 timeout=self._timeout,
                 open=False,
                 configure=_configure_connection,
+                check=AsyncConnectionPool.check_connection,
                 kwargs={"row_factory": dict_row},
             )
         )

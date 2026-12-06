@@ -2,14 +2,24 @@
 
 import logging
 import math
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Annotated, cast
 
 import httpx
 import psycopg
 import uvicorn
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Security, status
+from fastapi import (
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    Security,
+    status,
+)
 from pydantic import ValidationError
 
 from api_ingestion_service.auth import api_key_header, verify_api_key_value
@@ -22,7 +32,11 @@ from api_ingestion_service.config import PipelineConfig, load_config
 from api_ingestion_service.db import DatabaseManager
 from api_ingestion_service.embeddings import EmbeddingProvider, HashedNgramEmbedder
 from api_ingestion_service.loader import load_subscribers, save_churn_summary
-from api_ingestion_service.logging_config import configure_logging
+from api_ingestion_service.logging_config import (
+    configure_logging,
+    request_id_ctx,
+    sanitize_request_id,
+)
 from api_ingestion_service.models import (
     ChurnScoreRequest,
     ChurnSummary,
@@ -103,7 +117,12 @@ def create_app(
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         config = config_override if config_override is not None else load_config()
-        configure_logging(config.log_level)
+        configure_logging(
+            config.log_level,
+            log_format=config.effective_log_format,
+            service_name=config.service_name,
+            environment=config.environment,
+        )
         application.state.config = config
         application.state.latest_summary = None
         application.state.api_client = None
@@ -158,13 +177,52 @@ def create_app(
 
     application = FastAPI(
         title="Subscriber Churn API Ingestion Service",
-        version="0.2.0",
+        version="0.3.0",
         description=(
             "Async subscriber ingestion, churn-risk scoring, PostgreSQL persistence, "
             "and pgvector + tsvector hybrid knowledge search API."
         ),
         lifespan=lifespan,
     )
+
+    @application.middleware("http")
+    async def request_context_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        """Attach X-Request-ID correlation and emit structured HTTP access logs."""
+        request_id = sanitize_request_id(request.headers.get("X-Request-ID"))
+        token = request_id_ctx.set(request_id)
+        started_at = time.perf_counter()
+        try:
+            response = await call_next(request)
+        except Exception:
+            duration_ms = round((time.perf_counter() - started_at) * 1000.0, 2)
+            logger.exception(
+                "HTTP request failed",
+                extra={
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status_code": 500,
+                    "duration_ms": duration_ms,
+                },
+            )
+            raise
+        else:
+            duration_ms = round((time.perf_counter() - started_at) * 1000.0, 2)
+            response.headers["X-Request-ID"] = request_id
+            logger.info(
+                "HTTP request completed",
+                extra={
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status_code": response.status_code,
+                    "duration_ms": duration_ms,
+                },
+            )
+            return response
+        finally:
+            request_id_ctx.reset(token)
 
     @application.get(
         "/healthz",
@@ -457,8 +515,15 @@ app = create_app()
 def serve() -> None:
     """Run the FastAPI service via Uvicorn using validated host/port settings."""
     config = load_config()
+    configure_logging(
+        config.log_level,
+        log_format=config.effective_log_format,
+        service_name=config.service_name,
+        environment=config.environment,
+    )
     uvicorn.run(
         "api_ingestion_service.api:app",
         host=config.host,
         port=config.port,
+        access_log=config.effective_log_format != "json",
     )

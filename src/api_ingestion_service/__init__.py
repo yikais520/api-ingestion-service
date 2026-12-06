@@ -15,7 +15,12 @@ logger = logging.getLogger(__name__)
 async def run_pipeline() -> None:
     """Run the async subscriber ingestion and churn risk reporting pipeline."""
     config = load_config()
-    configure_logging(config.log_level)
+    configure_logging(
+        config.log_level,
+        log_format=config.effective_log_format,
+        service_name=config.service_name,
+        environment=config.environment,
+    )
 
     logger.info("Starting subscriber churn ingestion pipeline")
     if config.api_base_url is not None:
