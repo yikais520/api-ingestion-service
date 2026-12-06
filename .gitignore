@@ -23,3 +23,14 @@ wheels/
 
 # Generated sample output
 legacy_scripts/high_risk_report.json
+
+# Terraform local state & variable files (never commit state or local tfvars)
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+*.tfvars
+!*.tfvars.example
+override.tf
+override.tf.json
