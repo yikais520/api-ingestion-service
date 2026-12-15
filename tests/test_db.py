@@ -25,8 +25,11 @@ def test_load_schema_sql_contains_pgvector_and_hybrid_indexes() -> None:
     for expected in (
         "CREATE EXTENSION IF NOT EXISTS vector",
         "CREATE TABLE IF NOT EXISTS churn_runs",
+        "ADD COLUMN IF NOT EXISTS dead_letter_count",
         "CREATE TABLE IF NOT EXISTS scored_accounts",
         "CREATE TABLE IF NOT EXISTS retention_knowledge",
+        "CREATE TABLE IF NOT EXISTS dead_letter_records",
+        "idx_dead_letter_records_status_occurred",
         "search_tsv TSVECTOR GENERATED ALWAYS AS",
         "USING GIN (search_tsv)",
         "USING GIN (allowed_roles)",

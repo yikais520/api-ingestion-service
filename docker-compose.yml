@@ -31,12 +31,14 @@ services:
     container_name: api-ingestion-api
     restart: unless-stopped
     init: true
+    stop_grace_period: 30s
     env_file:
       - path: .env
         required: false
     environment:
       INGESTION_HOST: "0.0.0.0"
       INGESTION_PORT: "8000"
+      INGESTION_SHUTDOWN_TIMEOUT_SECONDS: "25"
       INGESTION_SERVICE_API_KEY: ${INGESTION_SERVICE_API_KEY:-replace-with-local-service-key}
       INGESTION_DATABASE_URL: postgresql://${POSTGRES_USER:-ingestion}:${POSTGRES_PASSWORD:-localdevpassword}@db:5432/${POSTGRES_DB:-churn_db}
     ports:

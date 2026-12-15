@@ -17,6 +17,9 @@ type FlaggedRiskTier = Literal["HIGH", "MEDIUM"]
 type IngestionSource = Literal["inline_batch", "local_json", "upstream_api"]
 type KnowledgeDocType = Literal["playbook", "promo_offer", "incident_note", "policy"]
 type AccessRole = Literal["analyst", "retention_agent", "manager", "admin"]
+type DeadLetterStatus = Literal["pending", "replayed", "discarded"]
+type HealthStatus = Literal["ok", "degraded"]
+type ReadinessStatus = Literal["ready", "not_ready"]
 
 
 class SubscriberRecord(BaseModel):
@@ -59,6 +62,17 @@ class SubscriberPageResponse(BaseModel):
     subscribers: tuple[SubscriberRecord, ...]
 
 
+class RawSubscriberPageEnvelope(BaseModel):
+    """Envelope contract used before per-record validation and dead-lettering."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    page: int = Field(ge=1)
+    total_pages: int = Field(ge=1)
+    fetched_at: datetime
+    subscribers: tuple[Any, ...]
+
+
 class ScoredAccount(BaseModel):
     """Result of evaluating churn risk for a single subscriber."""
 
@@ -81,24 +95,39 @@ class ChurnSummary(BaseModel):
     total_processed: int = Field(ge=0)
     flagged_count: int = Field(ge=0)
     parse_errors: int = Field(ge=0)
+    dead_letter_count: int = Field(default=0, ge=0)
     total_annual_rev_at_risk: float = Field(ge=0.0)
     flagged_accounts: tuple[ScoredAccount, ...]
 
 
 class HealthResponse(BaseModel):
-    """Liveness and optional database readiness payload for GET /healthz."""
+    """Liveness and optional database status payload for GET /healthz."""
 
     model_config = ConfigDict(frozen=True)
 
-    status: Literal["ok"] = "ok"
+    status: HealthStatus = "ok"
     service: str = "api-ingestion-service"
     upstream_configured: bool
     database_configured: bool = False
     database_healthy: bool | None = None
 
 
+class ReadinessResponse(BaseModel):
+    """Traffic-readiness and graceful-drain payload for GET /readyz."""
+
+    model_config = ConfigDict(frozen=True)
+
+    status: ReadinessStatus
+    service: str = "api-ingestion-service"
+    shutting_down: bool = False
+    in_flight_requests: int = Field(default=0, ge=0)
+    database_configured: bool = False
+    database_healthy: bool | None = None
+    reason: str | None = None
+
+
 class ChurnScoreRequest(BaseModel):
-    """Strict inbound request body for POST /v1/churn/score.
+    """Strict inbound request body validating every subscriber eagerly.
 
     Uses ``extra="forbid"`` at the request envelope level so caller typos fail
     fast with HTTP 422, while nested ``SubscriberRecord`` models still strip
@@ -108,6 +137,44 @@ class ChurnScoreRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     subscribers: tuple[SubscriberRecord, ...] = Field(min_length=1)
+
+
+class ChurnBatchScoreRequest(BaseModel):
+    """Inbound request body for POST /v1/churn/score with dead-letter support.
+
+    Uses ``extra="forbid"`` at the envelope level so caller typos fail fast
+    with HTTP 422. When ``quarantine_invalid`` is ``True`` (default), malformed
+    records are scrubbed of PII and routed to the dead-letter queue while valid
+    records are scored normally. Set ``quarantine_invalid=False`` for strict
+    all-or-nothing HTTP 422 validation.
+    """
+
+    model_config = ConfigDict(
+        frozen=True,
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "quarantine_invalid": True,
+                    "subscribers": [
+                        {
+                            "account_id": "ACC-10042",
+                            "plan_tier": "Magenta Max",
+                            "monthly_arpu": 85.5,
+                            "tenure_months": 4,
+                            "support_tickets_30d": 4,
+                            "dropped_call_rate": 0.08,
+                            "autopay_enabled": False,
+                            "promo_expiring_days": 12,
+                        }
+                    ],
+                }
+            ]
+        },
+    )
+
+    subscribers: tuple[Any, ...] = Field(min_length=1)
+    quarantine_invalid: bool = True
 
 
 class IngestRequest(BaseModel):
@@ -222,3 +289,70 @@ class KnowledgeSearchResponse(BaseModel):
     caller_role: AccessRole
     total_results: int = Field(ge=0)
     results: tuple[KnowledgeSearchResult, ...]
+
+
+class ValidationErrorDetail(BaseModel):
+    """PII-safe summary of a single Pydantic validation error (no raw inputs)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    loc: tuple[str | int, ...]
+    type: str
+    msg: str
+
+
+class DeadLetterRecord(BaseModel):
+    """PII-scrubbed malformed subscriber record quarantined for operator triage."""
+
+    model_config = ConfigDict(frozen=True)
+
+    source: IngestionSource
+    request_id: str | None = None
+    account_id: str | None = None
+    page_number: int | None = Field(default=None, ge=1)
+    record_index: int = Field(ge=0)
+    error_summary: str = Field(min_length=1)
+    validation_errors: tuple[ValidationErrorDetail, ...] = Field(min_length=1)
+    sanitized_payload: dict[str, Any] = Field(default_factory=dict)
+    occurred_at: datetime
+
+
+class DeadLetterRecordResponse(BaseModel):
+    """Persisted dead-letter record returned by GET/PATCH /v1/dead-letters."""
+
+    model_config = ConfigDict(frozen=True)
+
+    dlq_id: int = Field(ge=1)
+    run_id: int | None = None
+    source: IngestionSource
+    request_id: str | None = None
+    account_id: str | None = None
+    page_number: int | None = Field(default=None, ge=1)
+    record_index: int = Field(ge=0)
+    error_summary: str
+    validation_errors: tuple[ValidationErrorDetail, ...]
+    sanitized_payload: dict[str, Any]
+    status: DeadLetterStatus
+    occurred_at: datetime
+    resolved_at: datetime | None = None
+
+
+class DeadLetterStatusUpdateRequest(BaseModel):
+    """Request body for PATCH /v1/dead-letters/{dlq_id}."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    status: DeadLetterStatus
+
+
+class PaginatedDeadLettersResponse(BaseModel):
+    """Paginated response envelope for GET /v1/dead-letters."""
+
+    model_config = ConfigDict(frozen=True)
+
+    page: int = Field(ge=1)
+    page_size: int = Field(ge=1, le=100)
+    total_items: int = Field(ge=0)
+    total_pages: int = Field(ge=0)
+    has_next: bool
+    items: tuple[DeadLetterRecordResponse, ...]

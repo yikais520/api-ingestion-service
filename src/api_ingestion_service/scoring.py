@@ -99,12 +99,15 @@ def score_subscriber(
 def build_churn_summary(
     subscribers: Sequence[SubscriberRecord],
     config: PipelineConfig,
+    *,
+    dead_letter_count: int = 0,
 ) -> ChurnSummary:
     """Evaluate a batch of subscribers and build an aggregated churn summary.
 
     Args:
         subscribers: Sequence of normalized subscriber records to score.
         config: Pipeline configuration containing scoring thresholds.
+        dead_letter_count: Count of malformed records quarantined to the DLQ.
 
     Returns:
         An immutable ChurnSummary with flagged accounts sorted by descending risk.
@@ -127,6 +130,7 @@ def build_churn_summary(
         total_processed=len(subscribers),
         flagged_count=len(flagged),
         parse_errors=parse_errors,
+        dead_letter_count=dead_letter_count,
         total_annual_rev_at_risk=total_rev_at_risk,
         flagged_accounts=tuple(flagged),
     )

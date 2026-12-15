@@ -5,7 +5,8 @@ import logging
 
 from api_ingestion_service.client import SubscriberAPIClient
 from api_ingestion_service.config import load_config
-from api_ingestion_service.loader import load_subscribers, save_churn_summary
+from api_ingestion_service.dead_letter import append_dead_letters_jsonl
+from api_ingestion_service.loader import load_subscribers_with_dlq, save_churn_summary
 from api_ingestion_service.logging_config import configure_logging
 from api_ingestion_service.scoring import build_churn_summary
 
@@ -25,13 +26,29 @@ async def run_pipeline() -> None:
     logger.info("Starting subscriber churn ingestion pipeline")
     if config.api_base_url is not None:
         async with SubscriberAPIClient(config) as client:
-            subscribers = await client.fetch_all_subscribers()
+            batch = await client.fetch_all_subscribers_with_dlq()
     else:
-        subscribers = load_subscribers(config.input_path)
+        batch = load_subscribers_with_dlq(config.input_path)
 
-    summary = build_churn_summary(subscribers, config)
+    if batch.dead_letters:
+        dlq_output = (
+            config.dead_letter_path
+            if config.dead_letter_path is not None
+            else config.output_path.with_name("dead_letter_records.jsonl")
+        )
+        append_dead_letters_jsonl(batch.dead_letters, dlq_output)
+
+    summary = build_churn_summary(
+        batch.valid_records,
+        config,
+        dead_letter_count=len(batch.dead_letters),
+    )
     save_churn_summary(summary, config.output_path)
-    logger.info("Pipeline completed successfully")
+    logger.info(
+        "Pipeline completed successfully (processed=%d, dead_letters=%d)",
+        summary.total_processed,
+        summary.dead_letter_count,
+    )
 
 
 def main() -> None:

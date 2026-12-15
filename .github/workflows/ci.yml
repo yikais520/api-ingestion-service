@@ -108,7 +108,7 @@ jobs:
             api-ingestion-service:ci
 
           for i in $(seq 1 15); do
-            if curl -fsS http://127.0.0.1:8000/healthz; then
+            if curl -fsS http://127.0.0.1:8000/readyz; then
               echo ""
               break
             fi
@@ -119,11 +119,24 @@ jobs:
             sleep 1
           done
 
+          curl -fsS http://127.0.0.1:8000/healthz
+
           curl -fsS -X POST http://127.0.0.1:8000/v1/churn/ingest \
             -H "Content-Type: application/json" \
             -H "X-API-Key: ci-smoke-production-key-123456" \
             -H "X-Request-ID: ci-smoke-trace-001" \
             -d '{"persist_report": true}'
+
+          curl -fsS -X POST http://127.0.0.1:8000/v1/churn/score \
+            -H "Content-Type: application/json" \
+            -H "X-API-Key: ci-smoke-production-key-123456" \
+            -H "X-Request-ID: ci-smoke-dlq-001" \
+            -d '{"subscribers":[{"account_id":"ACC-BAD","email":"leak@example.com","plan_tier":"Magenta Max","tenure_months":-2,"support_tickets_30d":1,"dropped_call_rate":0.02,"autopay_enabled":true,"promo_expiring_days":30}]}' \
+            | grep -q '"dead_letter_count":1'
+
+          dlq_resp="$(curl -fsS http://127.0.0.1:8000/v1/dead-letters -H "X-API-Key: ci-smoke-production-key-123456")"
+          echo "${dlq_resp}" | grep -q '"account_id":"ACC-BAD"'
+          echo "${dlq_resp}" | grep -qv 'leak@example.com'
 
           docker logs api-ci-smoke | grep -q '"request_id":"ci-smoke-trace-001"'
 

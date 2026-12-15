@@ -23,6 +23,7 @@ wheels/
 
 # Generated sample output
 legacy_scripts/high_risk_report.json
+legacy_scripts/dead_letter_records.jsonl
 
 # Terraform local state & variable files (never commit state or local tfvars)
 .terraform/

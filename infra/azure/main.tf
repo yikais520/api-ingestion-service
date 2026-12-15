@@ -161,6 +161,12 @@ resource "azurerm_container_app" "api" {
         value = "8000"
       }
 
+      # Drain in-flight HTTP requests within Azure Container Apps' 30s SIGTERM window.
+      env {
+        name  = "INGESTION_SHUTDOWN_TIMEOUT_SECONDS"
+        value = "25"
+      }
+
       # Allow pool min_size=0 so serverless Postgres (Neon) can auto-suspend when idle.
       env {
         name  = "INGESTION_DB_POOL_MIN_SIZE"
@@ -188,7 +194,7 @@ resource "azurerm_container_app" "api" {
       startup_probe {
         transport               = "HTTP"
         port                    = 8000
-        path                    = "/healthz"
+        path                    = "/readyz"
         interval_seconds        = 5
         timeout                 = 5
         failure_count_threshold = 12
@@ -197,7 +203,7 @@ resource "azurerm_container_app" "api" {
       readiness_probe {
         transport               = "HTTP"
         port                    = 8000
-        path                    = "/healthz"
+        path                    = "/readyz"
         interval_seconds        = 15
         timeout                 = 5
         failure_count_threshold = 3
