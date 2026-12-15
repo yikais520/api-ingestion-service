@@ -13,15 +13,20 @@ from api_ingestion_service.db import DatabaseManager
 from api_ingestion_service.embeddings import EmbeddingProvider
 from api_ingestion_service.models import (
     ChurnSummary,
+    DeadLetterRecord,
+    DeadLetterRecordResponse,
+    DeadLetterStatus,
     FlaggedRiskTier,
     IngestionSource,
     KnowledgeDocType,
     KnowledgeDocumentInput,
     KnowledgeSearchRequest,
     KnowledgeSearchResult,
+    PaginatedDeadLettersResponse,
     PaginatedFlaggedAccountsResponse,
     RiskTier,
     ScoredAccount,
+    ValidationErrorDetail,
 )
 
 logger = logging.getLogger(__name__)
@@ -33,6 +38,7 @@ INSERT INTO churn_runs (
     total_processed,
     flagged_count,
     parse_errors,
+    dead_letter_count,
     total_annual_rev_at_risk
 )
 VALUES (
@@ -41,9 +47,93 @@ VALUES (
     %(total_processed)s,
     %(flagged_count)s,
     %(parse_errors)s,
+    %(dead_letter_count)s,
     %(total_annual_rev_at_risk)s
 )
 RETURNING run_id;
+"""
+
+_INSERT_DEAD_LETTER_SQL = """
+INSERT INTO dead_letter_records (
+    run_id,
+    source,
+    request_id,
+    account_id,
+    page_number,
+    record_index,
+    error_summary,
+    validation_errors,
+    sanitized_payload,
+    occurred_at
+)
+VALUES (
+    %(run_id)s,
+    %(source)s,
+    %(request_id)s,
+    %(account_id)s,
+    %(page_number)s,
+    %(record_index)s,
+    %(error_summary)s,
+    %(validation_errors)s,
+    %(sanitized_payload)s,
+    %(occurred_at)s
+)
+RETURNING dlq_id;
+"""
+
+_COUNT_DEAD_LETTERS_SQL = """
+SELECT COUNT(*) AS total_items
+FROM dead_letter_records
+WHERE (%(status)s::text IS NULL OR status = %(status)s)
+  AND (%(source)s::text IS NULL OR source = %(source)s);
+"""
+
+_LIST_DEAD_LETTERS_SQL = """
+SELECT
+    dlq_id,
+    run_id,
+    source,
+    request_id,
+    account_id,
+    page_number,
+    record_index,
+    error_summary,
+    validation_errors,
+    sanitized_payload,
+    status,
+    occurred_at,
+    resolved_at
+FROM dead_letter_records
+WHERE (%(status)s::text IS NULL OR status = %(status)s)
+  AND (%(source)s::text IS NULL OR source = %(source)s)
+ORDER BY occurred_at DESC, dlq_id DESC
+LIMIT %(limit)s
+OFFSET %(offset)s;
+"""
+
+_UPDATE_DEAD_LETTER_STATUS_SQL = """
+UPDATE dead_letter_records
+SET
+    status = %(status)s,
+    resolved_at = CASE
+        WHEN %(status)s = 'pending' THEN NULL
+        ELSE NOW()
+    END
+WHERE dlq_id = %(dlq_id)s
+RETURNING
+    dlq_id,
+    run_id,
+    source,
+    request_id,
+    account_id,
+    page_number,
+    record_index,
+    error_summary,
+    validation_errors,
+    sanitized_payload,
+    status,
+    occurred_at,
+    resolved_at;
 """
 
 _INSERT_SCORED_ACCOUNT_SQL = """
@@ -248,6 +338,59 @@ LIMIT %(limit)s;
 """
 
 
+def _dead_letter_row_params(
+    record: DeadLetterRecord,
+    *,
+    run_id: int | None,
+) -> dict[str, Any]:
+    """Serialize a DeadLetterRecord into psycopg query parameters."""
+    return {
+        "run_id": run_id,
+        "source": record.source,
+        "request_id": record.request_id,
+        "account_id": record.account_id,
+        "page_number": record.page_number,
+        "record_index": record.record_index,
+        "error_summary": record.error_summary,
+        "validation_errors": Jsonb(
+            [err.model_dump() for err in record.validation_errors]
+        ),
+        "sanitized_payload": Jsonb(record.sanitized_payload),
+        "occurred_at": record.occurred_at,
+    }
+
+
+def _row_to_dead_letter_response(row: dict[str, Any]) -> DeadLetterRecordResponse:
+    """Hydrate a PostgreSQL row into a DeadLetterRecordResponse."""
+    raw_errors = row["validation_errors"] or []
+    validation_errors = tuple(
+        ValidationErrorDetail.model_validate(item) for item in raw_errors
+    )
+    return DeadLetterRecordResponse(
+        dlq_id=int(row["dlq_id"]),
+        run_id=int(row["run_id"]) if row["run_id"] is not None else None,
+        source=cast(IngestionSource, row["source"]),
+        request_id=(
+            str(row["request_id"]) if row["request_id"] is not None else None
+        ),
+        account_id=(
+            str(row["account_id"]) if row["account_id"] is not None else None
+        ),
+        page_number=(
+            int(row["page_number"]) if row["page_number"] is not None else None
+        ),
+        record_index=int(row["record_index"]),
+        error_summary=str(row["error_summary"]),
+        validation_errors=validation_errors,
+        sanitized_payload=(
+            dict(row["sanitized_payload"]) if row["sanitized_payload"] else {}
+        ),
+        status=cast(DeadLetterStatus, row["status"]),
+        occurred_at=cast(datetime, row["occurred_at"]),
+        resolved_at=cast(datetime | None, row["resolved_at"]),
+    )
+
+
 class ChurnRepository:
     """Persists churn scoring runs and serves filtered SQL pagination."""
 
@@ -259,8 +402,9 @@ class ChurnRepository:
         summary: ChurnSummary,
         *,
         source: IngestionSource,
+        dead_letters: Sequence[DeadLetterRecord] = (),
     ) -> int:
-        """Persist a churn summary and its flagged accounts atomically."""
+        """Persist a churn summary, flagged accounts, and dead letters atomically."""
         async with self._db.connection() as conn:
             async with conn.transaction():
                 async with conn.cursor() as cur:
@@ -272,6 +416,7 @@ class ChurnRepository:
                             "total_processed": summary.total_processed,
                             "flagged_count": summary.flagged_count,
                             "parse_errors": summary.parse_errors,
+                            "dead_letter_count": summary.dead_letter_count,
                             "total_annual_rev_at_risk": (
                                 summary.total_annual_rev_at_risk
                             ),
@@ -297,11 +442,19 @@ class ChurnRepository:
                         ]
                         await cur.executemany(_INSERT_SCORED_ACCOUNT_SQL, account_rows)
 
+                    if dead_letters:
+                        dlq_rows = [
+                            _dead_letter_row_params(record, run_id=run_id)
+                            for record in dead_letters
+                        ]
+                        await cur.executemany(_INSERT_DEAD_LETTER_SQL, dlq_rows)
+
         logger.info(
-            "Persisted churn run_id=%d (source=%s, flagged=%d)",
+            "Persisted churn run_id=%d (source=%s, flagged=%d, dead_letters=%d)",
             run_id,
             source,
             len(summary.flagged_accounts),
+            len(dead_letters),
         )
         return run_id
 
@@ -488,3 +641,98 @@ class KnowledgeRepository:
             request.risk_tier,
         )
         return results
+
+
+class DeadLetterRepository:
+    """Persists, queries, and triages PII-scrubbed dead-letter records in Postgres."""
+
+    def __init__(self, db: DatabaseManager) -> None:
+        self._db = db
+
+    async def save_records(
+        self,
+        dead_letters: Sequence[DeadLetterRecord],
+        *,
+        run_id: int | None = None,
+    ) -> tuple[int, ...]:
+        """Insert dead-letter records atomically and return assigned dlq_id values."""
+        if not dead_letters:
+            return ()
+
+        assigned_ids: list[int] = []
+        async with self._db.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    for record in dead_letters:
+                        await cur.execute(
+                            _INSERT_DEAD_LETTER_SQL,
+                            _dead_letter_row_params(record, run_id=run_id),
+                        )
+                        row = await cur.fetchone()
+                        if row is not None:
+                            assigned_ids.append(int(row["dlq_id"]))
+
+        logger.warning(
+            "Persisted %d dead-letter record(s) to PostgreSQL (run_id=%s)",
+            len(assigned_ids),
+            run_id,
+        )
+        return tuple(assigned_ids)
+
+    async def list_records(
+        self,
+        *,
+        page: int,
+        page_size: int,
+        status: DeadLetterStatus | None = None,
+        source: IngestionSource | None = None,
+    ) -> PaginatedDeadLettersResponse:
+        """Query newest-first paginated dead-letter records with optional filters."""
+        filter_params = {"status": status, "source": source}
+        async with self._db.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(_COUNT_DEAD_LETTERS_SQL, filter_params)
+                count_row = await cur.fetchone()
+                total_items = int(count_row["total_items"]) if count_row else 0
+                total_pages = (
+                    math.ceil(total_items / page_size) if total_items > 0 else 0
+                )
+
+                offset = (page - 1) * page_size
+                await cur.execute(
+                    _LIST_DEAD_LETTERS_SQL,
+                    {
+                        **filter_params,
+                        "limit": page_size,
+                        "offset": offset,
+                    },
+                )
+                rows = await cur.fetchall()
+
+        items = tuple(_row_to_dead_letter_response(dict(row)) for row in rows)
+        return PaginatedDeadLettersResponse(
+            page=page,
+            page_size=page_size,
+            total_items=total_items,
+            total_pages=total_pages,
+            has_next=page < total_pages,
+            items=items,
+        )
+
+    async def update_status(
+        self,
+        dlq_id: int,
+        new_status: DeadLetterStatus,
+    ) -> DeadLetterRecordResponse | None:
+        """Update the triage status of a dead-letter record by dlq_id."""
+        async with self._db.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        _UPDATE_DEAD_LETTER_STATUS_SQL,
+                        {"dlq_id": dlq_id, "status": new_status},
+                    )
+                    row = await cur.fetchone()
+        if row is None:
+            return None
+        return _row_to_dead_letter_response(dict(row))

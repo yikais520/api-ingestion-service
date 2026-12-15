@@ -2,10 +2,12 @@
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from types import TracebackType
 from typing import Self
 
 import httpx
+from pydantic import ValidationError
 from tenacity import (
     AsyncRetrying,
     before_sleep_log,
@@ -16,7 +18,16 @@ from tenacity import (
 
 from api_ingestion_service.auth import OAuth2TokenError, OAuth2TokenManager
 from api_ingestion_service.config import PipelineConfig
-from api_ingestion_service.models import SubscriberPageResponse, SubscriberRecord
+from api_ingestion_service.dead_letter import (
+    ValidationBatchResult,
+    partition_subscriber_records,
+)
+from api_ingestion_service.models import (
+    DeadLetterRecord,
+    RawSubscriberPageEnvelope,
+    SubscriberPageResponse,
+    SubscriberRecord,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +38,14 @@ class TransientAPIError(RuntimeError):
 
 class PermanentAPIError(RuntimeError):
     """Non-retryable client or auth error (such as 401, 403, or 404)."""
+
+
+@dataclass(frozen=True, slots=True)
+class PageFetchResult:
+    """Single upstream page separated into valid records and dead letters."""
+
+    page_response: SubscriberPageResponse
+    dead_letters: tuple[DeadLetterRecord, ...]
 
 
 def _is_retryable_status(status_code: int) -> bool:
@@ -118,12 +137,19 @@ class SubscriberAPIClient:
             raise PermanentAPIError(msg) from exc
         return {"Authorization": f"Bearer {token}"}
 
-    async def fetch_page(self, page: int) -> SubscriberPageResponse:
-        """Fetch and validate a single page of subscribers with backoff retries.
+    async def fetch_page_with_dlq(
+        self,
+        page: int,
+        *,
+        request_id: str | None = None,
+    ) -> PageFetchResult:
+        """Fetch one page, quarantining malformed subscriber records to DLQ.
 
         Retries transient failures (429, 5xx, timeouts, network errors) using
         exponential backoff with jitter, refreshes OAuth2 tokens once on an
-        unexpected 401, and fails fast on persistent 4xx client/auth errors.
+        unexpected 401, fails fast on persistent 4xx/corrupt envelopes, and
+        quarantines individually malformed subscriber rows without aborting
+        valid records on the page.
         """
         if self._client is None:
             msg = "SubscriberAPIClient must be used inside an 'async with' block"
@@ -170,25 +196,61 @@ class SubscriberAPIClient:
                 if response.is_error:
                     msg = f"Permanent HTTP {response.status_code} on page {page}"
                     raise PermanentAPIError(msg)
-                return SubscriberPageResponse.model_validate_json(response.text)
+                try:
+                    envelope = RawSubscriberPageEnvelope.model_validate_json(
+                        response.text
+                    )
+                except ValidationError as exc:
+                    msg = f"Corrupt upstream page envelope on page {page}"
+                    raise PermanentAPIError(msg) from exc
+
+                partitioned = partition_subscriber_records(
+                    envelope.subscribers,
+                    source="upstream_api",
+                    request_id=request_id,
+                    page_number=envelope.page,
+                )
+                page_response = SubscriberPageResponse(
+                    page=envelope.page,
+                    total_pages=envelope.total_pages,
+                    fetched_at=envelope.fetched_at,
+                    subscribers=partitioned.valid_records,
+                )
+                return PageFetchResult(
+                    page_response=page_response,
+                    dead_letters=partitioned.dead_letters,
+                )
 
         msg = f"Exhausted retries fetching page {page}"
         raise TransientAPIError(msg)
+
+    async def fetch_page(self, page: int) -> SubscriberPageResponse:
+        """Fetch and validate a single page of subscribers with backoff retries."""
+        result = await self.fetch_page_with_dlq(page)
+        return result.page_response
 
     async def _fetch_page_bounded(
         self,
         page: int,
         semaphore: asyncio.Semaphore,
-    ) -> SubscriberPageResponse:
+        *,
+        request_id: str | None = None,
+    ) -> PageFetchResult:
         """Fetch one page while respecting the concurrency semaphore."""
         async with semaphore:
-            return await self.fetch_page(page)
+            return await self.fetch_page_with_dlq(page, request_id=request_id)
 
-    async def fetch_all_subscribers(self) -> list[SubscriberRecord]:
-        """Fetch page 1 to discover total_pages, then fetch remaining pages."""
+    async def fetch_all_subscribers_with_dlq(
+        self,
+        *,
+        request_id: str | None = None,
+    ) -> ValidationBatchResult:
+        """Fetch all pages concurrently, partitioning valid and dead-letter rows."""
         logger.info("Fetching subscriber page 1 from %s", self._base_url)
-        first_page = await self.fetch_page(1)
+        first_result = await self.fetch_page_with_dlq(1, request_id=request_id)
+        first_page = first_result.page_response
         all_records = list(first_page.subscribers)
+        all_dead_letters = list(first_result.dead_letters)
 
         if first_page.total_pages > 1:
             semaphore = asyncio.Semaphore(self._config.http_max_connections)
@@ -198,18 +260,33 @@ class SubscriberAPIClient:
                 first_page.total_pages - 1,
                 self._config.http_max_connections,
             )
-            pages = await asyncio.gather(
+            page_results = await asyncio.gather(
                 *(
-                    self._fetch_page_bounded(page_num, semaphore)
+                    self._fetch_page_bounded(
+                        page_num,
+                        semaphore,
+                        request_id=request_id,
+                    )
                     for page_num in remaining_pages
                 )
             )
-            for page_result in pages:
-                all_records.extend(page_result.subscribers)
+            for page_result in page_results:
+                all_records.extend(page_result.page_response.subscribers)
+                all_dead_letters.extend(page_result.dead_letters)
 
         logger.info(
-            "Fetched %d subscriber records across %d page(s)",
+            "Fetched %d valid subscriber records and %d dead-letter record(s) "
+            "across %d page(s)",
             len(all_records),
+            len(all_dead_letters),
             first_page.total_pages,
         )
-        return all_records
+        return ValidationBatchResult(
+            valid_records=tuple(all_records),
+            dead_letters=tuple(all_dead_letters),
+        )
+
+    async def fetch_all_subscribers(self) -> list[SubscriberRecord]:
+        """Fetch page 1 to discover total_pages, then fetch remaining pages."""
+        result = await self.fetch_all_subscribers_with_dlq()
+        return list(result.valid_records)

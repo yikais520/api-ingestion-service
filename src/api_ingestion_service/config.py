@@ -67,13 +67,16 @@ class PipelineConfig(BaseSettings):
     log_level: LogLevel = "INFO"
     log_format: LogFormat = "auto"
 
-    # HTTP server binding (override INGESTION_HOST=0.0.0.0 in containers)
+    # HTTP server binding & graceful shutdown (override INGESTION_HOST=0.0.0.0)
     host: str = "127.0.0.1"
     port: int = Field(default=8000, ge=1, le=65535)
+    shutdown_timeout_seconds: float = Field(default=25.0, gt=0.0, le=120.0)
 
-    # Local file fallback and report output
+    # Local file fallback, report output, and dead-letter handling
     input_path: Path = DEFAULT_INPUT_PATH
     output_path: Path = DEFAULT_OUTPUT_PATH
+    dead_letter_path: Path | None = None
+    dead_letter_max_memory_records: int = Field(default=1000, ge=1, le=10000)
 
     # Optional PostgreSQL URL (masked via SecretStr; ready for Compose/pgvector/Neon)
     database_url: SecretStr | None = None

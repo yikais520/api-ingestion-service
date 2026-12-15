@@ -1,4 +1,4 @@
--- Week 6: PostgreSQL + pgvector hybrid relational/vector schema
+-- Week 6–8: PostgreSQL + pgvector hybrid relational/vector & dead-letter schema
 -- Idempotent DDL executed during application startup or manual psql setup.
 
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -11,9 +11,15 @@ CREATE TABLE IF NOT EXISTS churn_runs (
     total_processed INTEGER NOT NULL CHECK (total_processed >= 0),
     flagged_count INTEGER NOT NULL CHECK (flagged_count >= 0),
     parse_errors INTEGER NOT NULL CHECK (parse_errors >= 0),
+    dead_letter_count INTEGER NOT NULL DEFAULT 0 CHECK (dead_letter_count >= 0),
     total_annual_rev_at_risk DOUBLE PRECISION NOT NULL CHECK (total_annual_rev_at_risk >= 0),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Idempotent forward-migration for databases initialized prior to Week 8
+ALTER TABLE churn_runs
+    ADD COLUMN IF NOT EXISTS dead_letter_count INTEGER NOT NULL DEFAULT 0
+    CHECK (dead_letter_count >= 0);
 
 CREATE INDEX IF NOT EXISTS idx_churn_runs_generated_at
     ON churn_runs (generated_at DESC, run_id DESC);
@@ -73,3 +79,30 @@ CREATE INDEX IF NOT EXISTS idx_retention_knowledge_filters
 CREATE INDEX IF NOT EXISTS idx_retention_knowledge_embedding_hnsw
     ON retention_knowledge USING hnsw (embedding vector_cosine_ops)
     WITH (m = 16, ef_construction = 64);
+
+-- 4. PII-scrubbed dead-letter queue for malformed subscriber records
+CREATE TABLE IF NOT EXISTS dead_letter_records (
+    dlq_id BIGSERIAL PRIMARY KEY,
+    run_id BIGINT REFERENCES churn_runs (run_id) ON DELETE SET NULL,
+    source TEXT NOT NULL CHECK (source IN ('inline_batch', 'local_json', 'upstream_api')),
+    request_id TEXT,
+    account_id TEXT,
+    page_number INTEGER CHECK (page_number IS NULL OR page_number >= 1),
+    record_index INTEGER NOT NULL CHECK (record_index >= 0),
+    error_summary TEXT NOT NULL,
+    validation_errors JSONB NOT NULL DEFAULT '[]'::jsonb,
+    sanitized_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'replayed', 'discarded')),
+    occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    resolved_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_dead_letter_records_status_occurred
+    ON dead_letter_records (status, occurred_at DESC, dlq_id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_dead_letter_records_source_occurred
+    ON dead_letter_records (source, occurred_at DESC, dlq_id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_dead_letter_records_request_id
+    ON dead_letter_records (request_id)
+    WHERE request_id IS NOT NULL;
