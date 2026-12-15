@@ -66,6 +66,7 @@ async def _clean_tables() -> AsyncIterator[None]:
                 await conn.execute(
                     """
                     TRUNCATE TABLE
+                        dead_letter_records,
                         scored_accounts,
                         churn_runs,
                         retention_knowledge
@@ -325,3 +326,87 @@ async def test_hybrid_search_rrf_rbac_and_relational_metadata_filters() -> None:
             hit["fts_rank"] is None and hit["fts_score"] == 0.0 for hit in sw_hits
         )
         assert all(hit["vec_rank"] is not None for hit in sw_hits)
+
+
+async def test_dead_letter_persistence_and_readiness_survive_app_restart() -> None:
+    """Dead-letter rows persist with run_id FK, zero PII, and triage state."""
+    mixed_subscribers = [
+        {
+            "account_id": "ACC-GOOD-PG",
+            "customer_name": "Valid Customer",
+            "email": "valid@example.com",
+            "plan_tier": "Magenta Max",
+            "monthly_arpu": 90.0,
+            "tenure_months": 3,
+            "support_tickets_30d": 5,
+            "dropped_call_rate": 0.09,
+            "autopay_enabled": False,
+            "promo_expiring_days": 5,
+        },
+        {
+            "account_id": "ACC-BAD-PG",
+            "customer_name": "Secret Person",
+            "email": "secret.person@example.com",
+            "ssn": "000-11-2222",
+            "plan_tier": "Go5G Plus",
+            "monthly_arpu": 75.0,
+            "tenure_months": -12,
+            "support_tickets_30d": 1,
+            "dropped_call_rate": 1.4,
+            "autopay_enabled": True,
+            "promo_expiring_days": 30,
+        },
+    ]
+
+    # Instance 1: verify /readyz DB readiness and persist mixed batch atomically
+    async with _live_api_client() as client_1:
+        ready = await client_1.get("/readyz")
+        assert ready.status_code == 200
+        assert ready.json()["status"] == "ready"
+        assert ready.json()["database_configured"] is True
+        assert ready.json()["database_healthy"] is True
+
+        scored = await client_1.post(
+            "/v1/churn/score",
+            headers={**AUTH_HEADERS, "X-Request-ID": "pg-dlq-trace-001"},
+            json={"subscribers": mixed_subscribers},
+        )
+        assert scored.status_code == 200
+        assert scored.json()["total_processed"] == 1
+        assert scored.json()["flagged_count"] == 1
+        assert scored.json()["dead_letter_count"] == 1
+
+    # Instance 2: fresh app reads persisted DLQ row from Postgres and triages it
+    async with _live_api_client() as client_2:
+        listed = await client_2.get(
+            "/v1/dead-letters",
+            headers=AUTH_HEADERS,
+            params={"status": "pending", "source": "inline_batch"},
+        )
+        assert listed.status_code == 200
+        body = listed.json()
+        assert body["total_items"] == 1
+        record = body["items"][0]
+        assert record["account_id"] == "ACC-BAD-PG"
+        assert record["run_id"] is not None
+        assert record["request_id"] == "pg-dlq-trace-001"
+        assert record["status"] == "pending"
+        assert "secret.person@example.com" not in listed.text
+        assert "000-11-2222" not in listed.text
+
+        dlq_id = record["dlq_id"]
+        resolved = await client_2.patch(
+            f"/v1/dead-letters/{dlq_id}",
+            headers=AUTH_HEADERS,
+            json={"status": "replayed"},
+        )
+        assert resolved.status_code == 200
+        assert resolved.json()["status"] == "replayed"
+        assert resolved.json()["resolved_at"] is not None
+
+        replayed_only = await client_2.get(
+            "/v1/dead-letters",
+            headers=AUTH_HEADERS,
+            params={"status": "replayed"},
+        )
+        assert replayed_only.json()["total_items"] == 1

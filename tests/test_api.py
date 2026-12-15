@@ -1,5 +1,6 @@
 """FastAPI integration tests using in-memory ASGITransport and respx."""
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -11,7 +12,7 @@ import pytest
 import respx
 from pydantic import SecretStr
 
-from api_ingestion_service.api import create_app
+from api_ingestion_service.api import ShutdownState, create_app
 from api_ingestion_service.config import PipelineConfig
 
 BASE_URL = "https://api.example.com"
@@ -91,6 +92,8 @@ async def test_healthz_is_public_and_reports_upstream_mode() -> None:
         ("POST", "/v1/churn/score", {"subscribers": [_raw_subscriber("ACC-1")]}),
         ("POST", "/v1/churn/ingest", {}),
         ("GET", "/v1/churn/flagged", None),
+        ("GET", "/v1/dead-letters", None),
+        ("PATCH", "/v1/dead-letters/1", {"status": "discarded"}),
         (
             "POST",
             "/v1/knowledge/documents",
@@ -365,17 +368,20 @@ async def test_knowledge_routes_return_503_when_database_unconfigured() -> None:
     assert search.status_code == 503
 
 
-async def test_openapi_schema_exposes_all_six_routes() -> None:
-    """OpenAPI schema documents all expected endpoints."""
+async def test_openapi_schema_exposes_all_nine_routes() -> None:
+    """OpenAPI schema documents all expected system, churn, DLQ, and knowledge paths."""
     async with _test_client(_make_config()) as client:
         resp = await client.get("/openapi.json")
     assert resp.status_code == 200
     paths = set(resp.json()["paths"].keys())
     assert {
         "/healthz",
+        "/readyz",
         "/v1/churn/score",
         "/v1/churn/ingest",
         "/v1/churn/flagged",
+        "/v1/dead-letters",
+        "/v1/dead-letters/{dlq_id}",
         "/v1/knowledge/documents",
         "/v1/knowledge/search",
     }.issubset(paths)
@@ -412,3 +418,233 @@ async def test_request_id_middleware_echoes_and_mints_correlation_headers(
     assert isinstance(access_events[0]["duration_ms"], float)
     # Inbound API key must never appear in stdout JSON logs
     assert API_KEY not in captured.out
+
+
+async def test_readyz_reports_ready_unhealthy_db_and_shutting_down() -> None:
+    """GET /readyz returns 200 ready, 503 when DB is down, and 503 when draining."""
+
+    class _FailingDB:
+        async def ping(self) -> bool:
+            return False
+
+    app = create_app(config_override=_make_config())
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+        ) as client:
+            ready = await client.get("/readyz")
+            assert ready.status_code == 200
+            assert ready.json()["status"] == "ready"
+            assert ready.json()["shutting_down"] is False
+
+            # Simulate configured database failing its readiness ping
+            app.state.config = _make_config(
+                database_url=SecretStr("postgresql://user:pass@localhost:5432/churn")
+            )
+            app.state.db = _FailingDB()
+
+            health_degraded = await client.get("/healthz")
+            assert health_degraded.status_code == 200
+            assert health_degraded.json()["status"] == "degraded"
+            assert health_degraded.json()["database_healthy"] is False
+
+            not_ready_db = await client.get("/readyz")
+            assert not_ready_db.status_code == 503
+            assert not_ready_db.json()["status"] == "not_ready"
+            assert not_ready_db.json()["reason"] == "database_unavailable"
+
+            # Simulate SIGTERM initiating graceful shutdown
+            app.state.shutdown_state.begin_shutdown(reason="test_sigterm")
+            not_ready_drain = await client.get("/readyz")
+            assert not_ready_drain.status_code == 503
+            assert not_ready_drain.json()["shutting_down"] is True
+            assert not_ready_drain.json()["reason"] == "shutting_down"
+
+            # New non-probe requests are rejected immediately with Retry-After
+            rejected = await client.get("/v1/churn/flagged", headers=AUTH_HEADERS)
+            assert rejected.status_code == 503
+            assert rejected.headers["Retry-After"] == "5"
+            assert rejected.headers["Connection"] == "close"
+            assert "X-Request-ID" in rejected.headers
+
+
+async def test_shutdown_state_waits_for_in_flight_drain_and_respects_timeout() -> None:
+    """ShutdownState blocks until active requests finish or times out cleanly."""
+    state = ShutdownState()
+    assert await state.wait_for_drain(0.1) is True
+
+    state.track_request_start()
+    state.begin_shutdown(reason="sigterm")
+    assert state.shutting_down is True
+    assert state.in_flight_requests == 1
+
+    async def _finish_work() -> None:
+        await asyncio.sleep(0.02)
+        state.track_request_end()
+
+    finisher = asyncio.create_task(_finish_work())
+    drained = await state.wait_for_drain(1.0)
+    await finisher
+    assert drained is True
+    assert state.in_flight_requests == 0
+
+    # Timeout case when work hangs beyond grace window
+    hanging = ShutdownState()
+    hanging.track_request_start()
+    hanging.begin_shutdown(reason="sigterm")
+    assert await hanging.wait_for_drain(0.02) is False
+
+
+async def test_score_quarantines_malformed_records_and_supports_dlq_triage(
+    tmp_path: Path,
+) -> None:
+    """POST /v1/churn/score quarantines bad rows to DLQ, JSONL, and triage API."""
+    dlq_file = tmp_path / "dlq.jsonl"
+    cfg = _make_config(dead_letter_path=dlq_file)
+
+    valid_sub = _raw_subscriber("ACC-VALID")
+    malformed_sub = {
+        **_raw_subscriber("ACC-BAD"),
+        "tenure_months": -5,
+        "ssn": "123-45-6789",
+    }
+
+    async with _test_client(cfg) as client:
+        # 1. Default quarantine_invalid=True scores valid rows and dead-letters bad rows
+        resp = await client.post(
+            "/v1/churn/score",
+            headers={**AUTH_HEADERS, "X-Request-ID": "trace-dlq-score"},
+            json={"subscribers": [valid_sub, malformed_sub]},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["total_processed"] == 1
+        assert body["flagged_count"] == 1
+        assert body["dead_letter_count"] == 1
+        assert body["flagged_accounts"][0]["account_id"] == "ACC-VALID"
+        assert "123-45-6789" not in resp.text
+
+        # 2. Strict mode (quarantine_invalid=False) fails fast with 422 and zero PII
+        strict_resp = await client.post(
+            "/v1/churn/score",
+            headers=AUTH_HEADERS,
+            json={
+                "quarantine_invalid": False,
+                "subscribers": [valid_sub, malformed_sub],
+            },
+        )
+        assert strict_resp.status_code == 422
+        assert "j.patel@example.com" not in strict_resp.text
+        assert "123-45-6789" not in strict_resp.text
+
+        # 3. Inspect DLQ via GET /v1/dead-letters
+        listed = await client.get(
+            "/v1/dead-letters",
+            headers=AUTH_HEADERS,
+            params={"status": "pending", "source": "inline_batch"},
+        )
+        assert listed.status_code == 200
+        dlq_body = listed.json()
+        assert dlq_body["total_items"] == 1
+        item = dlq_body["items"][0]
+        assert item["account_id"] == "ACC-BAD"
+        assert item["request_id"] == "trace-dlq-score"
+        assert item["status"] == "pending"
+        assert "ssn" in item["sanitized_payload"]["_stripped_fields"]
+        assert "123-45-6789" not in listed.text
+        assert "j.patel@example.com" not in listed.text
+
+        # 4. Triage DLQ item via PATCH /v1/dead-letters/{dlq_id}
+        dlq_id = item["dlq_id"]
+        patched = await client.patch(
+            f"/v1/dead-letters/{dlq_id}",
+            headers=AUTH_HEADERS,
+            json={"status": "replayed"},
+        )
+        assert patched.status_code == 200
+        assert patched.json()["status"] == "replayed"
+        assert patched.json()["resolved_at"] is not None
+
+        # Pending filter now returns 0 items
+        pending_after = await client.get(
+            "/v1/dead-letters",
+            headers=AUTH_HEADERS,
+            params={"status": "pending"},
+        )
+        assert pending_after.json()["total_items"] == 0
+
+        # Missing dlq_id returns 404
+        missing = await client.patch(
+            "/v1/dead-letters/9999",
+            headers=AUTH_HEADERS,
+            json={"status": "discarded"},
+        )
+        assert missing.status_code == 404
+
+    # Optional JSONL audit file was also written without PII
+    assert dlq_file.exists()
+    jsonl_text = dlq_file.read_text(encoding="utf-8")
+    assert "ACC-BAD" in jsonl_text
+    assert "123-45-6789" not in jsonl_text
+
+
+async def test_ingest_quarantines_malformed_records_in_local_and_upstream_modes(
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+) -> None:
+    """POST /v1/churn/ingest isolates bad subscriber records instead of aborting."""
+    bad_row = {**_raw_subscriber("ACC-BAD-ROW"), "dropped_call_rate": 2.0}
+    input_file = tmp_path / "mixed.json"
+    input_file.write_text(
+        json.dumps(
+            {
+                "page": 1,
+                "total_pages": 1,
+                "fetched_at": "2026-12-14T18:00:00Z",
+                "subscribers": [_raw_subscriber("ACC-GOOD-LOCAL"), bad_row],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    async with _test_client(_make_config(input_path=input_file)) as client:
+        local_resp = await client.post("/v1/churn/ingest", headers=AUTH_HEADERS)
+        assert local_resp.status_code == 200
+        assert local_resp.json()["total_processed"] == 1
+        assert local_resp.json()["dead_letter_count"] == 1
+
+        dlq_local = await client.get(
+            "/v1/dead-letters",
+            headers=AUTH_HEADERS,
+            params={"source": "local_json"},
+        )
+        assert dlq_local.json()["total_items"] == 1
+        assert dlq_local.json()["items"][0]["account_id"] == "ACC-BAD-ROW"
+
+    # Upstream mode with mixed valid + invalid subscriber
+    respx_mock.get(f"{BASE_URL}/subscribers", params={"page": "1"}).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "page": 1,
+                "total_pages": 1,
+                "fetched_at": "2026-12-14T18:00:00Z",
+                "subscribers": [_raw_subscriber("ACC-GOOD-UP"), bad_row],
+            },
+        )
+    )
+    async with _test_client(_make_config(api_base_url=BASE_URL)) as client:
+        up_resp = await client.post("/v1/churn/ingest", headers=AUTH_HEADERS)
+        assert up_resp.status_code == 200
+        assert up_resp.json()["total_processed"] == 1
+        assert up_resp.json()["dead_letter_count"] == 1
+
+        dlq_up = await client.get(
+            "/v1/dead-letters",
+            headers=AUTH_HEADERS,
+            params={"source": "upstream_api"},
+        )
+        assert dlq_up.json()["total_items"] == 1
+        assert dlq_up.json()["items"][0]["page_number"] == 1

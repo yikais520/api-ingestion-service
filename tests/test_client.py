@@ -240,3 +240,58 @@ async def test_client_maps_oauth2_token_failure_to_permanent_error(
             await client.fetch_page(1)
 
     assert token_route.call_count == 1
+
+
+async def test_fetch_all_subscribers_with_dlq_quarantines_bad_rows_across_pages(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """Malformed rows on page 2 are dead-lettered without failing valid pages."""
+    page_1 = _make_page_payload(page=1, total_pages=2, account_id="ACC-OK-1")
+    page_2 = _make_page_payload(page=2, total_pages=2, account_id="ACC-OK-2")
+    page_2["subscribers"].append(
+        {
+            "account_id": "ACC-BAD-2",
+            "customer_name": "PII Leak Check",
+            "email": "leak@example.com",
+            "plan_tier": "Magenta Max",
+            "monthly_arpu": 80.0,
+            "tenure_months": -10,
+            "support_tickets_30d": 1,
+            "dropped_call_rate": 0.02,
+            "autopay_enabled": True,
+            "promo_expiring_days": 30,
+        }
+    )
+
+    respx_mock.get(f"{BASE_URL}/subscribers", params={"page": "1"}).mock(
+        return_value=httpx.Response(200, json=page_1)
+    )
+    respx_mock.get(f"{BASE_URL}/subscribers", params={"page": "2"}).mock(
+        return_value=httpx.Response(200, json=page_2)
+    )
+
+    async with SubscriberAPIClient(_fast_retry_config()) as client:
+        batch = await client.fetch_all_subscribers_with_dlq(request_id="req-up-1")
+
+    assert [r.account_id for r in batch.valid_records] == ["ACC-OK-1", "ACC-OK-2"]
+    assert len(batch.dead_letters) == 1
+    dlq = batch.dead_letters[0]
+    assert dlq.account_id == "ACC-BAD-2"
+    assert dlq.page_number == 2
+    assert dlq.request_id == "req-up-1"
+    assert "leak@example.com" not in dlq.model_dump_json()
+
+
+async def test_fetch_page_with_dlq_fails_fast_on_corrupt_envelope(
+    respx_mock: respx.MockRouter,
+) -> None:
+    """Corrupt page envelope raises PermanentAPIError without burning retries."""
+    route = respx_mock.get(f"{BASE_URL}/subscribers", params={"page": "1"}).mock(
+        return_value=httpx.Response(200, json={"page": 0, "subscribers": []})
+    )
+
+    async with SubscriberAPIClient(_fast_retry_config(http_max_retries=3)) as client:
+        with pytest.raises(PermanentAPIError, match="Corrupt upstream page envelope"):
+            await client.fetch_page_with_dlq(1)
+
+    assert route.call_count == 1
