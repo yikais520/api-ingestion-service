@@ -6,11 +6,11 @@ This runbook deploys `api-ingestion-service` to **Azure Container Apps** with **
 
 ```mermaid
 flowchart LR
-    Client["HTTPS Client"] --> Ingress["Azure Container App<br/>(Scale 0 -> 3, HTTPS TLS)"]
-    GHCR["GitHub Container Registry<br/>(ghcr.io linux/amd64)"] -. pull .-> Ingress
-    Ingress -- "User-Assigned Managed Identity<br/>(Key Vault Secrets User only)" --> KV["Azure Key Vault<br/>(RBAC Enabled)"]
-    Ingress -- "psycopg SSL pool<br/>(min=0, check_connection)" --> DB["Neon / Supabase<br/>PostgreSQL + pgvector"]
-    Ingress -- "stdout single-line JSON<br/>(X-Request-ID)" --> LAW["Azure Log Analytics<br/>+ Application Insights"]
+    Client["HTTPS Client"] --> Ingress["Azure Container App\n(Scale 0 to 3, HTTPS TLS,\n/healthz + /readyz, 25s drain)"]
+    GHCR["GitHub Container Registry\n(ghcr.io linux/amd64)"] -. "pull" .-> Ingress
+    Ingress -- "User-Assigned Managed Identity\n(Key Vault Secrets User only)" --> KV["Azure Key Vault\n(RBAC Enabled)"]
+    Ingress -- "psycopg SSL pool\n(min=0, check_connection)" --> DB["Neon / Supabase\nPostgreSQL + pgvector + DLQ"]
+    Ingress -- "stdout single-line JSON\n(X-Request-ID)" --> LAW["Azure Log Analytics\n+ Application Insights"]
 ```
 
 - **Monthly cost (~$0/mo when lightly used):**
@@ -117,8 +117,9 @@ echo "Live API: ${APP_URL}"
 ### 8. Verify the live deployment end-to-end
 
 ```bash
-# 1. Public health + PostgreSQL readiness check
+# 1. Public process liveness (/healthz) and PostgreSQL readiness (/readyz) checks
 curl -sS "${APP_URL}/healthz"
+curl -sS "${APP_URL}/readyz"
 
 # 2. Protected ingestion & scoring (persisted to Neon/Supabase)
 curl -sS -X POST "${APP_URL}/v1/churn/ingest" \
@@ -127,7 +128,17 @@ curl -sS -X POST "${APP_URL}/v1/churn/ingest" \
   -H "X-Request-ID: smoke-live-001" \
   -d '{"persist_report": false}'
 
-# 3. Upsert & hybrid-search a retention playbook via pgvector + tsvector RRF
+# 3. Verify PII-safe dead-letter quarantine & triage
+curl -sS -X POST "${APP_URL}/v1/churn/score" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: <YOUR_PROD_API_KEY>" \
+  -H "X-Request-ID: smoke-dlq-001" \
+  -d '{"subscribers":[{"account_id":"ACC-BAD-SMOKE","email":"never-leak@example.com","plan_tier":"Magenta Max","tenure_months":-1,"support_tickets_30d":0,"dropped_call_rate":0.01,"autopay_enabled":true,"promo_expiring_days":30}]}'
+
+curl -sS "${APP_URL}/v1/dead-letters?status=pending" \
+  -H "X-API-Key: <YOUR_PROD_API_KEY>"
+
+# 4. Upsert & hybrid-search a retention playbook via pgvector + tsvector RRF
 curl -sS -X POST "${APP_URL}/v1/knowledge/documents" \
   -H "Content-Type: application/json" \
   -H "X-API-Key: <YOUR_PROD_API_KEY>" \

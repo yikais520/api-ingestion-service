@@ -29,6 +29,11 @@ output "app_fqdn" {
 }
 
 output "healthz_url" {
-  description = "Public HTTPS liveness/readiness endpoint."
+  description = "Public HTTPS process liveness endpoint."
   value       = "https://${azurerm_container_app.api.ingress[0].fqdn}/healthz"
+}
+
+output "readyz_url" {
+  description = "Public HTTPS traffic readiness and database probe endpoint."
+  value       = "https://${azurerm_container_app.api.ingress[0].fqdn}/readyz"
 }
